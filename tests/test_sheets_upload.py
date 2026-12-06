@@ -10,8 +10,8 @@ import numpy as np
 import pandas as pd
 import requests
 
-from sheets_upload import dataframe_to_rows, to_sheet_cell, update_sheet
-from forex_dates import get_latest_date
+from forex.sheets import dataframe_to_rows, to_sheet_cell, update_sheet
+from forex.dates import get_latest_date
 
 
 HEADERS = [
@@ -118,7 +118,7 @@ class DataframeConversionTests(unittest.TestCase):
             requests.Request("POST", "https://example.invalid", json={"values": frame.values.tolist()}).prepare()
         # CSV output succeeds with the same values that break the JSON upload.
         self.assertIn(LATEST, frame.to_csv(index=False))
-        with self.assertLogs("sheets_upload", level="WARNING") as logs:
+        with self.assertLogs("forex.sheets", level="WARNING") as logs:
             rows = dataframe_to_rows(frame)
         self.assertEqual(rows, [[LATEST, "", "", ""]])
         assert_request_safe(rows)
@@ -138,7 +138,7 @@ class DataframeConversionTests(unittest.TestCase):
         })
         frame.index = [17, 3]
         original = frame.copy(deep=True)
-        with self.assertLogs("sheets_upload", level="WARNING"):
+        with self.assertLogs("forex.sheets", level="WARNING"):
             rows = dataframe_to_rows(frame)
         self.assertEqual(rows, [
             [LATEST, 7, 4.5, False, "2026-11-06T00:00:00", ""],
@@ -149,7 +149,7 @@ class DataframeConversionTests(unittest.TestCase):
 
     def test_diagnostics_aggregate_counts_and_do_not_warn_for_literal_blanks(self):
         frame = pd.DataFrame({"Date": [LATEST] * 3, "Rate": [np.inf, np.inf, np.inf], "Text": [""] * 3})
-        with self.assertLogs("sheets_upload", level="WARNING") as logs:
+        with self.assertLogs("forex.sheets", level="WARNING") as logs:
             dataframe_to_rows(frame)
         self.assertEqual(len(logs.output), 1)
         self.assertIn("replaced 3 cell(s) in column 'Rate'", logs.output[0])
@@ -185,7 +185,7 @@ class UpdateSheetTests(unittest.TestCase):
             self.book.add_worksheet.return_value = sheet
         else:
             self.book.worksheet.return_value = sheet
-        with redirect_stdout(self.output), self.assertLogs("sheets_upload", level="WARNING"):
+        with redirect_stdout(self.output), self.assertLogs("forex.sheets", level="WARNING"):
             update_sheet("FX_WIDE", self.frame if frame is None else frame, spreadsheet=self.book, latest=LATEST)
         pd.testing.assert_frame_equal(self.frame, self.original)
         return sheet
@@ -221,7 +221,7 @@ class UpdateSheetTests(unittest.TestCase):
             update_sheet("FX_WIDE", self.frame, spreadsheet=self.book, latest=LATEST)
         self.assertEqual(sheet.calls, [])
 
-    @patch("forex_dates.requests.get")
+    @patch("forex.dates.requests.get")
     def test_saturday_published_date_appends_friday_once(self, get):
         get.return_value.json.return_value = {
             "date": LATEST, "rates": {"PHP": 63.017},
@@ -229,7 +229,7 @@ class UpdateSheetTests(unittest.TestCase):
         latest = get_latest_date(date(2026, 11, 7))
         sheet = RecordingWorksheet([HEADERS, ["2026-11-05"]])
         self.book.worksheet.return_value = sheet
-        with redirect_stdout(self.output), self.assertLogs("sheets_upload", level="WARNING"):
+        with redirect_stdout(self.output), self.assertLogs("forex.sheets", level="WARNING"):
             update_sheet("FX_WIDE", self.frame, spreadsheet=self.book, latest=latest)
         self.assertEqual(len(sheet.calls), 1)
         self.assertEqual(sheet.calls[0][0], "append_rows")
