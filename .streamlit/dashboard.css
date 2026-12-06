@@ -369,6 +369,13 @@
     padding: 18px 22px;
 }
 .peso-forecast-summary p { margin: 0; }
+.peso-forecast-reliability {
+    flex: 0 0 100%;
+    padding-top: 12px;
+    border-top: 1px solid var(--peso-border);
+    color: var(--peso-text);
+    font-size: .9rem;
+}
 .peso-forecast-summary .peso-rate {
     font-size: clamp(2.3rem, 5vw, 3.55rem);
     font-weight: 720;
