@@ -8,3 +8,4 @@ statsmodels
 openpyxl
 gspread
 oauth2client
+lxml

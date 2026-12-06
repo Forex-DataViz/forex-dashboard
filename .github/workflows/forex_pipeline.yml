@@ -3,11 +3,13 @@ on:
   schedule:
     - cron: '0 10 * * 1-5'
   workflow_dispatch:
+concurrency: forex-pipeline
 permissions:
   contents: write
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v3
       - name: Set up Python
@@ -15,7 +17,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install dependencies
-        run: pip install requests pandas gspread oauth2client lxml openpyxl
+        run: pip install requests numpy pandas gspread oauth2client lxml openpyxl
       - name: Run script
         env:
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
@@ -27,5 +29,7 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add FX_WIDE.csv
-          git commit -m "Update FX_WIDE.csv [$(date +%Y-%m-%d)]" || echo "No changes"
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "Update FX_WIDE.csv [$(date +%Y-%m-%d)]"
+            git push
+          fi

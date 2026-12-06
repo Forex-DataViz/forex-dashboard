@@ -5,16 +5,16 @@ import numpy as np
 import plotly.express as px
 import plotly.graph_objs as go
 
-# ML Libraries
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import mean_squared_error, r2_score
+from pathlib import Path
+
+from forex_forecast import evaluate_forecast, monthly_features
 
 # =========================================================
 # PAGE CONFIGURATION
 # =========================================================
 
 st.set_page_config(
-    page_title="PHP/USD Forex Dashboard",
+    page_title="USD/PHP Forex Dashboard",
     layout="wide",
 )
 
@@ -46,8 +46,8 @@ section[data-testid="stSidebar"] .stRadio div {
 # =========================================================
 
 @st.cache_data
-def load_data():
-    df = pd.read_csv("FX_WIDE.csv")
+def load_data(csv_path, modified_at):
+    df = pd.read_csv(csv_path)
 
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     df = df.dropna(subset=["Date"])
@@ -56,7 +56,16 @@ def load_data():
 
     return df
 
-df = load_data()
+csv_path = Path(__file__).with_name("FX_WIDE.csv")
+df = load_data(csv_path, csv_path.stat().st_mtime_ns)
+if df.empty:
+    st.error("No exchange-rate observations are available.")
+    st.stop()
+
+@st.cache_data(show_spinner=False)
+def backtest_forecast(features, horizon):
+    return evaluate_forecast(features, horizon)
+
 
 # =========================================================
 # DIFFERENCE VARIABLES
@@ -97,14 +106,10 @@ def corr_strength(corr):
 # TITLE
 # =========================================================
 
-st.title("PHP/USD Forex Analysis Dashboard")
+st.title("USD/PHP Forex Analysis Dashboard")
 
-st.markdown("""
-### Hello!
-This is a dashboard that explores the PHP/USD exchange rates from 2000 to present.
-The dataset is collected daily through an active API feel free to visit
-https://github.com/Forex-DataViz/forex-dashboard for the full code.
-""")
+st.caption(f"Latest available FX observation: {df['Date'].max():%d %b %Y}")
+st.markdown("Explore historical USD/PHP exchange rates and Philippine and US economic indicators.")
 
 # =========================================================
 # SIDEBAR
@@ -117,7 +122,7 @@ section = st.sidebar.radio(
     [
         "Overview",
         "Trend Analysis",
-        "Economic Drivers",
+        "Economic Indicators",
         "Correlation Analysis",
         "Predictive Modeling",
         "Credits"
@@ -149,7 +154,7 @@ if section == "Overview":
     col1, col2, col3 = st.columns(3)
 
     col1.metric(
-        "Latest PHP/USD",
+        "Latest USD/PHP",
         f"{latest_rate:.2f}"
     )
 
@@ -158,7 +163,7 @@ if section == "Overview":
     )
 
     col2.metric(
-        "Highest PHP/USD",
+        "Highest USD/PHP",
         f"{highest_rate:.2f}"
     )
 
@@ -167,7 +172,7 @@ if section == "Overview":
     )
 
     col3.metric(
-        "Lowest PHP/USD",
+        "Lowest USD/PHP",
         f"{lowest_rate:.2f}"
     )
 
@@ -189,7 +194,7 @@ if section == "Overview":
         df,
         x="Date",
         y="USD_to_PHP",
-        title="PHP/USD Exchange Rate (2000 - Present)"
+        title="USD/PHP Exchange Rate (2000 - Present)"
     )
 
     # -----------------------------
@@ -413,7 +418,7 @@ elif section == "Trend Analysis":
     fig.update_layout(
         title = "Rolling Average Trend Analysis",
         xaxis_title="Date",
-        yaxis_title="PHP/USD"
+        yaxis_title="USD/PHP"
     )
 
     st.plotly_chart(fig, width="stretch")
@@ -429,20 +434,20 @@ elif section == "Trend Analysis":
 
     st.subheader("Exchange Rate Volatility")
 
-    df["Volatility"] = df["USD_to_PHP"].rolling(30).std()
+    df["Volatility"] = df["USD_to_PHP"].pct_change(fill_method=None).rolling(30).std() * 100
 
     vol_fig = px.line(
         df,
         x="Date",
         y="Volatility",
-        title="30-Day Rolling Volatility"
+        title="Volatility Over 30 Daily Returns",
+        labels={"Volatility": "Standard deviation of daily returns (%)"}
     )
 
     st.plotly_chart(vol_fig, width="stretch")
 
     st.markdown("""
-        Volatility measures the magnitude and frequency 
-        of exchange rate fluctuations over time.
+        Volatility is the standard deviation of the past 30 daily returns, expressed as a percentage.
         """)
 
     # =====================================================
@@ -463,7 +468,7 @@ elif section == "Trend Analysis":
         yearly,
         x="Year",
         y="Average_Rate",
-        title="Average Yearly PHP/USD"
+        title="Average Yearly USD/PHP"
     )
 
     st.plotly_chart(yearly_fig, width="stretch")
@@ -472,9 +477,10 @@ elif section == "Trend Analysis":
 # ECONOMIC DRIVERS
 # =========================================================
 
-elif section == "Economic Drivers":
+elif section == "Economic Indicators":
 
-    st.header("Economic Drivers of Philippine Peso")
+    st.header("Economic Indicators and the Philippine Peso")
+    st.caption("Macro values are shown by reference period and may include later releases or revisions.")
 
     numeric_cols = df.select_dtypes(include=np.number).columns.tolist()
 
@@ -523,14 +529,14 @@ elif section == "Economic Drivers":
 
     st.markdown("""
             This graph examines the relationship between the selected
-            economic variable and the PHP/USD exchange rate.
+            economic variable and the USD/PHP exchange rate.
 
             - Positive correlation:
-              As the variable increases, PHP/USD tends to increase
+              As the variable increases, USD/PHP tends to increase
               (peso depreciates).
 
             - Negative correlation:
-              As the variable increases, PHP/USD tends to decrease
+              As the variable increases, USD/PHP tends to decrease
               (peso appreciates).
 
             Correlation does not necessarily imply causation,
@@ -544,6 +550,7 @@ elif section == "Economic Drivers":
 elif section == "Correlation Analysis":
 
     st.header("Correlation Analysis")
+    st.caption("Correlations describe historical associations using macro values by reference period.")
 
     corr_df = df.select_dtypes(include=np.number)
 
@@ -587,396 +594,54 @@ elif section == "Correlation Analysis":
 
 elif section == "Predictive Modeling":
 
-    st.header("Predictive Modeling")
-
-    st.markdown("""
-    ### Model Purpose
-
-    This section uses Random Forest Regression to estimate
-    the relationship between macroeconomic indicators
-    and PHP/USD exchange rate movement.
-
-    The model also generates a short-term forecast
-    using historical exchange rate patterns.
-    """)
-
-    # =====================================================
-    # DATA PREP
-    # =====================================================
-
-    model_df = df.copy()
-
-    # Monthly sampling
-    model_df = (
-        model_df
-        .set_index("Date")
-        .resample("ME")
-        .mean(numeric_only=True)
-        .reset_index()
+    st.header("Monthly USD/PHP Forecast")
+    st.caption(
+        "The model uses completed monthly exchange-rate averages. "
+        "Each historical forecast is fitted using outcomes available at that time."
     )
 
-    # Lag
-    model_df["Lag_1"] = (
-        model_df["USD_to_PHP"].shift(1)
-    )
-
-    model_df["Lag_2"] = (
-        model_df["USD_to_PHP"].shift(2)
-    )
-
-    model_df["Lag_3"] = (
-        model_df["USD_to_PHP"].shift(3)
-    )
-
-    # Rolling values
-    model_df["Rolling_Mean_3"] = (
-        model_df["USD_to_PHP"]
-        .rolling(3)
-        .mean()
-    )
-
-    model_df["Rolling_STD_3"] = (
-        model_df["USD_to_PHP"]
-        .rolling(3)
-        .std()
-    )
-
-    model_df = model_df.dropna()
-
-    target = "USD_to_PHP"
-
-    numeric_cols = (
-        model_df
-        .select_dtypes(include=np.number)
-        .columns
-    )
-
-    features = [
-        col for col in numeric_cols
-        if col != target
-    ]
-
-    X = model_df[features]
-    y = model_df[target]
-
-    split_index = int(len(X) * 0.8)
-
-    X_train = X.iloc[:split_index]
-    X_test = X.iloc[split_index:]
-
-    y_train = y.iloc[:split_index]
-    y_test = y.iloc[split_index:]
-
-    model = RandomForestRegressor(
-        n_estimators=100,
-        max_depth=5,
-        min_samples_leaf=5,
-        random_state=42
-    )
-
-    model.fit(X_train, y_train)
-
-    # =====================================================
-    # PREDICTIONS
-    # =====================================================
-
-    train_predictions = model.predict(X_train)
-
-    predictions = model.predict(X_test)
-
-    # =====================================================
-    # TRAINING METRICS
-    # =====================================================
-
-    train_rmse = np.sqrt(
-        mean_squared_error(y_train, train_predictions)
-    )
-
-    train_r2 = r2_score(
-        y_train,
-        train_predictions
-    )
-
-    # =====================================================
-    # TESTING METRICS
-    # =====================================================
-
-    rmse = np.sqrt(
-        mean_squared_error(y_test, predictions)
-    )
-
-    r2 = r2_score(y_test, predictions)
-
-    # =====================================================
-    # METRIC DISPLAY
-    # =====================================================
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    col1.metric(
-        "Train RMSE",
-        round(train_rmse, 4)
-    )
-
-    col2.metric(
-        "Test RMSE",
-        round(rmse, 4)
-    )
-
-    col3.metric(
-        "Train R²",
-        round(train_r2, 4)
-    )
-
-    col4.metric(
-        "Test R²",
-        round(r2, 4)
-    )
-
-    st.markdown("""
-    - RMSE measures average prediction error.
-      Lower RMSE values indicate smaller prediction errors 
-      and better model performance.
-
-    - R² measures how much variation in exchange rates
-      is explained by the model. Values closer to 1 indicate
-      stronger explanatory power.
-    """)
-
-    # =====================================================
-    # FEATURE IMPORTANCE
-    # =====================================================
-
-    importance = pd.DataFrame({
-        "Feature": features,
-        "Importance": model.feature_importances_
-    })
-
-    # Remove lag + rolling variables from display
-    display_importance = importance[
-        ~importance["Feature"].str.contains(
-            "Lag_|Rolling",
-            case=False,
-            regex=True
-        )
-    ]
-
-    display_importance = (
-        display_importance
-        .sort_values("Importance", ascending=True)
-    )
-
-    importance_fig = px.bar(
-        display_importance,
-        x="Importance",
-        y="Feature",
-        orientation="h",
-        title="Macroeconomic Feature Importance"
-    )
-
-    st.plotly_chart(
-        importance_fig,
-        width="stretch"
-    )
-
-    st.subheader("Macroeconomic Variable Importance")
-
-    st.dataframe(
-        display_importance.sort_values(
-            "Importance",
-            ascending=False
-        ),
-        width="stretch"
-    )
-
-    st.markdown("""
-    Feature importance estimates which macroeconomic variables
-    contribute most to exchange rate movement predictions.
-
-    Lag and rolling variables are excluded from this display
-    to focus only on macroeconomic indicators.
-    """)
-
-    # =====================================================
-    # RESIDUAL ANALYSIS
-    # =====================================================
-
-    # Residuals
-    train_residuals = y_train - train_predictions
-    test_residuals = y_test - predictions
-
-    # =====================================================
-    # TRAINING RESIDUALS
-    # =====================================================
-
-    train_residual_df = pd.DataFrame({
-        "Date": pd.to_datetime(model_df["Date"].iloc[:split_index]),
-        "Residuals": train_residuals
-    })
-
-    train_fig = px.scatter(
-        train_residual_df,
-        x="Date",
-        y="Residuals",
-        title="Training Set Residuals",
-        opacity=0.7
-    )
-
-    train_fig.add_hline(
-        y=0,
-        line_dash="dash"
-    )
-
-    st.plotly_chart(
-        train_fig,
-        width="stretch"
-    )
-
-    st.markdown("""
-    ### Training Residual Interpretation
-
-    This graph shows the residuals from the training dataset.
-
-    Residuals represent the difference between actual
-    and predicted exchange rates.
-
-    Residual = Actual − Predicted
-
-    Interpretation:
-    - Residuals near zero indicate accurate predictions.
-    - Positive residuals indicate underprediction.
-    - Negative residuals indicate overprediction.
-
-    The training residual plot helps determine whether
-    the model learned general exchange rate patterns
-    or excessively memorized historical data.
-    """)
-
-    # =====================================================
-    # TEST RESIDUALS
-    # =====================================================
-
-    test_residual_df = pd.DataFrame({
-        "Date": pd.to_datetime(model_df["Date"].iloc[split_index:]),
-        "Residuals": test_residuals
-    })
-
-    test_fig = px.scatter(
-        test_residual_df,
-        x="Date",
-        y="Residuals",
-        title="Testing Set Residuals"
-    )
-
-    test_fig.add_hline(
-        y=0,
-        line_dash="dash"
-    )
-
-    st.plotly_chart(
-        test_fig,
-        width="stretch"
-    )
-
-    st.markdown("""
-    ### Testing Residual Interpretation
-
-    This graph shows residuals from unseen testing data.
-
-    The testing residuals are more important for evaluating
-    real-world predictive performance because the model
-    has not previously seen these observations.
-    
-    ### Interpretation of the Graph
-    Early on residuals are minimal, meaning it was able to be predicted by the model.
-    Once you reach mid 2025 to 2026 the residuals skyrocket. This says that predicting forex rates
-    will be more difficult since the patterns are more unpredictable.
-    """)
-
-    # =====================================================
-    # FORECASTING
-    # =====================================================
-
-    st.subheader("2-Month Forecast (Direction-Based)")
-
-    latest = X.iloc[-1:].copy()
-
-    # First forecast
-    month1_prediction = model.predict(latest)[0]
-
-    # Second forecast input
-    latest2 = latest.copy()
-
-    # Store previous lag values
-    old_lag1 = latest["Lag_1"].values[0]
-    old_lag2 = latest["Lag_2"].values[0]
-
-    # Update lag structure
-    latest2["Lag_1"] = month1_prediction
-    latest2["Lag_2"] = old_lag1
-    latest2["Lag_3"] = old_lag2
-
-    rolling_values = [
-        month1_prediction,
-        old_lag1,
-        old_lag2
-    ]
-
-    latest2["Rolling_Mean_3"] = np.mean(rolling_values)
-
-    latest2["Rolling_STD_3"] = np.std(rolling_values, ddof=1)
-
-    # Second forecast
-    month2_prediction = model.predict(latest2)[0]
-
-    last_date = model_df["Date"].iloc[-1]
-
-    forecast_date_1 = (
-        last_date + pd.offsets.MonthEnd(1)
-    )
-
-    forecast_date_2 = (
-        last_date + pd.offsets.MonthEnd(2)
-    )
-
-    # Direction
-    last_actual = model_df["USD_to_PHP"].iloc[-1]
-
-    month1_label = (
-        "Peso Weakening"
-        if month1_prediction > last_actual
-        else "Peso Strengthening"
-    )
-
-    month2_label = (
-        "Peso Weakening"
-        if month2_prediction > month1_prediction
-        else "Peso Strengthening"
-    )
-
-    forecast_df = pd.DataFrame({
-        "Forecast Date": [
-            forecast_date_1.strftime("%Y-%m-%d"),
-            forecast_date_2.strftime("%Y-%m-%d")
-        ],
-        "Predicted PHP/USD": [
-            round(month1_prediction, 4),
-            round(month2_prediction, 4)
-        ],
-        "Direction": [
-            month1_label,
-            month2_label
-        ]
-    })
-
-    st.subheader("Forecast Table")
-
-    st.dataframe(forecast_df)
-
-    st.warning("""
-    Forecasts are experimental estimates based on historical patterns
-    and should not be interpreted as financial advice.
-    """)
+    features = monthly_features(df)
+    forecasts = []
+
+    for horizon in (1, 2):
+        history, prediction = backtest_forecast(features, horizon)
+        st.subheader(f"{horizon}-Month Horizon")
+        if history.empty:
+            st.info("More completed months are needed for a walk-forward evaluation.")
+            continue
+
+        actual_direction = np.sign(history["Actual"] - history["Unchanged-rate baseline"])
+        metrics = []
+        for method in ("Random forest", "Unchanged-rate baseline"):
+            direction = np.sign(history[method] - history["Unchanged-rate baseline"])
+            metrics.append({
+                "Method": method,
+                "MAE (PHP per USD)": (history[method] - history["Actual"]).abs().mean(),
+                "Directional accuracy (%)": 100 * (direction == actual_direction).mean(),
+            })
+        st.caption(f"{len(history)} walk-forward forecasts from {history['Month'].iloc[0]} to {history['Month'].iloc[-1]}.")
+        st.dataframe(pd.DataFrame(metrics).round(3), hide_index=True)
+        st.line_chart(history.set_index("Month"))
+
+        beats_baseline = metrics[0]["MAE (PHP per USD)"] < metrics[1]["MAE (PHP per USD)"]
+        if prediction is None:
+            st.info("The latest completed observation has insufficient forecast history.")
+        elif horizon == 1 or beats_baseline:
+            forecasts.append({
+                "Target month": str(features.index[-1] + horizon),
+                "Forecast (PHP per USD)": round(prediction, 3),
+                "Baseline (PHP per USD)": round(features["Latest average"].iloc[-1], 3),
+            })
+            if not beats_baseline:
+                st.info("The unchanged-rate baseline had equal or lower error in this backtest.")
+        else:
+            st.info("The two-month model must beat the baseline on MAE before its forecast is shown.")
+
+    if forecasts:
+        st.subheader("Forecasts Based on the Last Complete Month of Data")
+        st.dataframe(pd.DataFrame(forecasts), hide_index=True)
+        if features.index[-1] + 1 < pd.Timestamp.now(tz="Asia/Manila").tz_localize(None).to_period("M"):
+            st.info("The local dataset lags the current month. Check the target month before using these estimates.")
 
 # =========================================================
 # CREDITS
@@ -995,7 +660,7 @@ elif section == "Credits":
        - Thom Daniel Yutuc
 
        ## Data Sources
-       - Frankfurter API - Daily PHP/USD
+       - Frankfurter API - Daily USD/PHP
        - Worldbank API - GDP, FDI, Inflation
        - U.S. Energy Information Administration (EIA) - Monthly Brent Crude Oil
        - Federal Reserve Economic Data (FRED) - US monthly policy
