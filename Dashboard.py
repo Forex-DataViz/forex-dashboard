@@ -272,6 +272,12 @@ def show_today(frame):
         </div>
     """)
 
+    st.markdown(
+        "**Forecast takeaway.** In backtests using data through October 2026, assuming the peso–dollar "
+        "rate stayed unchanged produced smaller average errors than the model at both the one- and "
+        "two-month horizons."
+    )
+
     chart_frame = st.container(key="exchange_chart_frame")
     with chart_frame, st.container(key="exchange_toolbar"):
         title, controls, fullscreen = st.columns([1.45, 1.15, .53], vertical_alignment="center", gap="small")
