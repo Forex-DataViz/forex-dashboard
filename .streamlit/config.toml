@@ -1,0 +1,17 @@
+[theme]
+font = "sans serif"
+
+[theme.light]
+primaryColor = "#08796F"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#EAF2F4"
+textColor = "#172C3C"
+
+[theme.dark]
+primaryColor = "#14B8A6"
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#111C2E"
+textColor = "#F1F5F9"
+
+[client]
+toolbarMode = "viewer"

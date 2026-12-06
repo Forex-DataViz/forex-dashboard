@@ -1,8 +1,8 @@
-streamlit
+streamlit>=1.65.0
 requests
 pandas
 numpy
-plotly
+plotly>=5.20
 scikit-learn
 statsmodels
 openpyxl
