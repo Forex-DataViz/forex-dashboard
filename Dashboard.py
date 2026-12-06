@@ -677,7 +677,14 @@ def show_context(frame):
         st.caption("Select a bar to update the indicator chart above.")
     st.caption("Correlation does not establish causation. Annual and monthly results differ in resolution and sample size.")
     with st.expander("Correlation data"):
-        st.dataframe(table.round(2), hide_index=True, width="stretch")
+        correlation_table = table.to_html(
+            index=False, border=0, justify="left", na_rep="—",
+            formatters={"Matched periods": "{:d}".format, "Correlation": "{:+.2f}".format},
+        )
+        st.html(
+            '<div class="correlation-data-table" role="region" aria-label="Correlation data" tabindex="0">'
+            f'{correlation_table}</div>'
+        )
 
 
 def show_forecast(frame):
