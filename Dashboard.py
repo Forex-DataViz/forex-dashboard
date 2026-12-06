@@ -712,6 +712,22 @@ def show_forecast(frame):
         st.caption("Run the selected horizon to see its predicted average and historical evaluation.")
         return
     features, history, prediction = cache[key]
+    methods = ("Random forest", "Unchanged-rate baseline")
+    if history.empty:
+        reliability_note = "There are too few historical forecasts to compare this estimate with the baseline."
+    else:
+        actual = history["Actual"]
+        baseline = history[methods[1]]
+        errors = history[list(methods)].sub(actual, axis=0).abs().mean()
+        model_error, baseline_error = errors
+        if np.isclose(model_error, baseline_error, rtol=1e-9, atol=1e-12):
+            reliability_note = "The model and unchanged-rate baseline were equally accurate"
+        elif model_error < baseline_error:
+            reliability_note = "The model was historically more accurate than the unchanged-rate baseline"
+        else:
+            reliability_note = "Historically, assuming the rate stayed unchanged was more accurate than the model"
+        reliability_note += f" at the {horizon}-month horizon."
+
     if prediction is None:
         st.info("The latest available month has insufficient history for this forecast.")
     else:
@@ -726,15 +742,16 @@ def show_forecast(frame):
                     <p class="peso-unit">Predicted average · {target:%B %Y}</p>
                     <p class="peso-rate">₱{prediction:.2f}</p>
                     <p class="peso-unit">Per US dollar</p>
+                    <p class="peso-unit">Data through {origin:%B %Y} (last completed month used)</p>
                 </div>
                 <div>
                     <p class="peso-unit">Unchanged-rate baseline</p>
                     <p><strong>₱{baseline_rate:.2f}</strong></p>
                     <p class="peso-unit">{delta_sign}₱{abs(delta):.2f} vs. baseline per US dollar</p>
                 </div>
+                <p class="peso-forecast-reliability">{reliability_note}</p>
             </div>
         """)
-        st.caption(f"Forecast uses completed monthly data through {origin:%B %Y}.")
         if target < today.to_period("M"):
             st.info("This target month has passed. A current forecast requires more recent observations.")
 
@@ -742,14 +759,9 @@ def show_forecast(frame):
         st.info("More completed months are needed to compare the model with the unchanged-rate baseline.")
         return
 
-    actual = history["Actual"]
-    baseline = history["Unchanged-rate baseline"]
-    methods = ("Random forest", "Unchanged-rate baseline")
-    errors = (history[list(methods)].sub(actual, axis=0).abs()).mean()
+    if prediction is None:
+        st.write(reliability_note)
     error_labels = errors.map("₱{:.2f}".format)
-    beats_baseline = errors[methods[0]] < errors[methods[1]]
-    equal = np.isclose(errors[methods[0]], errors[methods[1]], rtol=1e-9, atol=1e-12)
-    outcome = "matched" if equal else ("outperformed" if beats_baseline else "underperformed")
     accuracy = (np.sign(history[methods[0]] - baseline) == np.sign(actual - baseline)).mean()
     metric_cards([
         ("Random forest MAE", error_labels[methods[0]], "Per US dollar", ""),
@@ -757,12 +769,6 @@ def show_forecast(frame):
         ("Model direction correct", f"{accuracy:.1%}", "Across historical forecasts", ""),
         ("Historical forecasts", str(len(history)), f"{horizon}-month horizon", ""),
     ])
-    if errors[methods[1]] > 0 and not equal:
-        difference = abs(errors[methods[0]] / errors[methods[1]] - 1)
-        relative = f" Model MAE was {difference:.1%} {'lower' if beats_baseline else 'higher'}."
-    else:
-        relative = ""
-    st.write(f"The random forest **{outcome}** the unchanged-rate baseline.{relative}")
     fig = go.Figure(go.Bar(
         x=errors.to_list(), y=list(methods), orientation="h",
         marker=dict(color=[INDIGO, AMBER], cornerradius=6),
