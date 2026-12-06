@@ -1,9 +1,12 @@
 import os
 import json
+import re
 import time
 import requests
 import pandas as pd
 from pathlib import Path
+from calendar import month_abbr, month_name
+from io import StringIO
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 
@@ -202,92 +205,81 @@ ph_rate = get_bsp_policy_rate()
 # ─────────────────────────────────────────
 # BSP GIR
 # ─────────────────────────────────────────
+def parse_bsp_gir_rows(rows, gir_column):
+    """Read reserves from the identified GIR column and the period cells to its left."""
+    months = {
+        label.lower(): number
+        for number in range(1, 13)
+        for label in (month_name[number], month_abbr[number])
+    }
+    observations = {}
+    year = None
+    for row in rows:
+        period_cells = [str(cell).strip() for cell in row[:gir_column]]
+        row_year = next(
+            (match for cell in period_cells
+             if (match := re.fullmatch(r"((?:19|20)[0-9]{2})(?:[.]0+)?", cell))),
+            None,
+        )
+        if row_year:
+            year = int(row_year[1])
+        if year is None:
+            continue
+
+        month = next(
+            (months[name] for cell in period_cells if cell
+             if (name := cell.lower().split()[0].rstrip(".")) in months),
+            None,
+        )
+        if month is None and row_year is None:
+            continue
+
+        value = str(row[gir_column]).strip().replace(",", "")
+        if not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value):
+            continue
+
+        # The source is in millions of USD. The dashboard uses billions.
+        period = (year, month or 12)
+        if month is not None or period not in observations:
+            observations[period] = round(float(value) / 1000, 4)
+
+    return observations
+
+
 def get_bsp_monthly_gir():
-    print("Fetching BSP Monthly GIR data...")
+    print("Fetching BSP Monthly GIR data...", flush=True)
     url = "https://www.bsp.gov.ph/Statistics/sdds/table12_data.aspx"
-    try:
-        try:
-            tables = pd.read_html(url, flavor="lxml")
-        except Exception:
-            tables = pd.read_html(url)
+    response = requests.get(url, timeout=30)
+    response.raise_for_status()
 
-        # Table 0 is the one we need, 59 rows x 19 columns
-        raw = tables[0].copy()
-
-        # Based on debug output:
-        # Column 0 = Year
-        # Column 2 = Month
-        # Column 3 = GIR value
-
-        year_col = raw[0]
-        month_col = raw[2]
-        gir_col = raw[3]
-
-        month_map = {
-            "Jan": "01", "January": "01",
-            "Feb": "02", "February": "02",
-            "Mar": "03", "March": "03",
-            "Apr": "04", "April": "04",
-            "May": "05",
-            "Jun": "06", "June": "06",
-            "Jul": "07", "July": "07",
-            "Aug": "08", "August": "08",
-            "Sep": "09", "September": "09",
-            "Oct": "10", "October": "10",
-            "Nov": "11", "November": "11",
-            "Dec": "12", "December": "12",
-        }
-
-        records = []
-        current_year = None
-
-        for i in range(len(raw)):
-            year_val = str(year_col.iloc[i]).strip()
-            month_val = str(month_col.iloc[i]).strip()
-            gir_val = str(gir_col.iloc[i]).strip()
-
-            # Update current year if this row has one
-            if year_val.isdigit() and len(year_val) == 4:
-                current_year = year_val
-
-            if current_year is None:
+    for table in pd.read_html(StringIO(response.text), header=None):
+        rows = list(table.itertuples(index=False, name=None))
+        header = list(table.columns)
+        if isinstance(table.columns, pd.MultiIndex):
+            header = list(zip(*header))
+        else:
+            header = [header]
+        rows = [*header, *rows]
+        for index, row in enumerate(rows):
+            gir_column = next(
+                (column for column, cell in enumerate(row)
+                 if str(cell).strip().upper() == "GIR"),
+                None,
+            )
+            if gir_column is None:
                 continue
+            observations = parse_bsp_gir_rows(rows[index + 1:], gir_column)
+            if observations:
+                series = pd.Series(
+                    {pd.Timestamp(year=year, month=month, day=1): value
+                     for (year, month), value in observations.items()},
+                    name="BSP_Gross_International_Reserves",
+                ).sort_index()
+                print(f"Loaded {len(series)} BSP GIR observations through {series.index[-1]:%Y-%m}.")
+                return series.to_frame()
 
-            # Convert GIR to numeric
-            gir_clean = gir_val.replace(",", "").replace("P", "").strip()
-            try:
-                gir_num = float(gir_clean)
-            except ValueError:
-                continue
+    raise ValueError("BSP GIR table did not contain recognizable dated reserves observations.")
 
-            # Only keep valid GIR values
-            if gir_num < 1000:
-                continue
-
-            # Determine month
-            month_clean = month_val.replace("P", "").strip()
-            month_num = month_map.get(month_clean, None)
-
-            if month_num:
-                date_str = f"{current_year}-{month_num}-01"
-            else:
-                # Annual row -- use December
-                date_str = f"{current_year}-12-01"
-
-            records.append({
-                "Date": pd.to_datetime(date_str),
-                "BSP_Gross_International_Reserves": round(gir_num / 1000, 4)
-            })
-
-        gir_df = pd.DataFrame(records)
-        gir_df = gir_df.drop_duplicates(subset=["Date"])
-        gir_df = gir_df.set_index("Date").sort_index()
-
-        return gir_df
-
-    except Exception as e:
-        print(f"Error fetching BSP GIR: {e}")
-        return pd.DataFrame()
 
 gir_monthly = get_bsp_monthly_gir()
 
