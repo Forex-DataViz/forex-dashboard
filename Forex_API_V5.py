@@ -3,10 +3,13 @@ import json
 import time
 import requests
 import pandas as pd
-from forex_dates import get_latest_date
+from pathlib import Path
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
-from sheets_upload import update_sheet
+
+from forex_dataset import COLUMNS, publish_csv, validate_dataset
+from forex_dates import get_latest_date
+from sheets_upload import dataframe_to_rows
 
 start_time = time.perf_counter()
 
@@ -35,10 +38,12 @@ if latest is None:
 # ─────────────────────────────────────────
 print("Fetching Daily Forex...")
 
-url_usd = f"https://api.frankfurter.app/2000-01-01..{latest}?from=USD&to=PHP"
+url_usd = f"https://api.frankfurter.app/1999-12-30..{latest}?from=USD&to=PHP"
 
+fx_response = requests.get(url_usd, timeout=30)
+fx_response.raise_for_status()
 df_usd = pd.DataFrame.from_dict(
-    requests.get(url_usd).json()["rates"], orient="index"
+    fx_response.json()["rates"], orient="index"
 ).rename(columns={"PHP": "USD_to_PHP"})
 
 df_fx = df_usd.copy()
@@ -52,12 +57,12 @@ def world_bank(country, indicator, col_name):
     print(f"Fetching World Bank: {col_name}...")
 
     url = (
-        f"http://api.worldbank.org/v2/country/{country}"
+        f"https://api.worldbank.org/v2/country/{country}"
         f"/indicator/{indicator}?format=json&per_page=20000"
     )
 
     try:
-        data = requests.get(url).json()[1]
+        data = requests.get(url, timeout=30).json()[1]
 
         return pd.DataFrame([
             {"Year": int(d["date"]), col_name: d["value"]}
@@ -81,7 +86,7 @@ wb_data = [
     world_bank("PH", CPI_IND, "PH_Inflation"),
 ]
 
-wb_final = wb_data[0].join(wb_data[1:])
+wb_final = pd.concat(wb_data, axis=1)
 
 # ─────────────────────────────────────────
 # EIA OIL PRICES
@@ -102,7 +107,7 @@ def get_oil_prices():
     )
 
     try:
-        response = requests.get(url).json()
+        response = requests.get(url, timeout=30).json()
         records = response["response"]["data"]
 
         df = pd.DataFrame([
@@ -134,7 +139,7 @@ def get_fred(series_id, col_name):
     )
 
     try:
-        response = requests.get(url).json()
+        response = requests.get(url, timeout=30).json()
 
         if "observations" not in response:
             print(f"No observations for {col_name}: {response.get('error_message', 'unknown error')}")
@@ -185,7 +190,6 @@ def get_bsp_policy_rate():
 
         df = df.dropna(subset=["PH_Policy_Rate"])
         df = df[["Date", "PH_Policy_Rate"]].set_index("Date").sort_index()
-        df = df.resample("D").ffill()
 
         return df
 
@@ -290,30 +294,28 @@ gir_monthly = get_bsp_monthly_gir()
 # ─────────────────────────────────────────
 # MERGE ALL DATA
 # ─────────────────────────────────────────
-df = df_fx.join(wb_final, on="Year")
-df = df.drop(columns=["Year"])
+# Annual and monthly macro series are descriptive reference-period data.
+# The dashboard forecast uses only the FX observations.
+df = df_fx.join(wb_final, on="Year").drop(columns="Year").sort_index()
+fx_months = df.index.to_period("M")
+for series in (oil, us_rate, gir_monthly):
+    if not series.empty:
+        monthly = series.copy()
+        monthly.index = monthly.index.to_period("M")
+        matched = monthly.reindex(fx_months)
+        matched.index = df.index
+        df = df.join(matched)
 
-df = df.reset_index().rename(columns={"index": "Date"})
-df["Date"] = pd.to_datetime(df["Date"])
-df = df.set_index("Date")
+if not ph_rate.empty:
+    df = df.join(ph_rate.reindex(df.index, method="ffill"))
 
-for monthly_df in [oil, us_rate, ph_rate, gir_monthly]:
-    if not monthly_df.empty:
-        monthly_daily = monthly_df.resample("D").ffill()
-        df = df.join(monthly_daily, how="left")
+df_wide = df.rename_axis("Date").reset_index()
+df_wide["Date"] = df_wide["Date"].dt.strftime("%Y-%m-%d")
 
-df = df.reset_index().rename(columns={"index": "Date"})
-df["Date"] = df["Date"].astype(str)
-
-df = df.ffill().bfill()
-
-df_wide = df.sort_values("Date", ascending=True)
-
-# ─────────────────────────────────────────
-# EXPORT CSV
-# ─────────────────────────────────────────
-df_wide.to_csv("FX_WIDE.csv", index=False)
-print("CSV saved: FX_WIDE.csv")
+csv_path = Path("FX_WIDE.csv")
+previous_dates = pd.read_csv(csv_path, usecols=["Date"])["Date"] if csv_path.exists() else ()
+validate_dataset(df_wide, latest, previous_dates)
+df_wide = df_wide[COLUMNS]
 
 # ─────────────────────────────────────────
 # GOOGLE SHEETS UPLOAD
@@ -339,7 +341,24 @@ else:
 client = gspread.authorize(creds)
 spreadsheet = client.open("PH Forex Dashboard")
 
-update_sheet("FX_WIDE", df_wide, spreadsheet=spreadsheet, latest=latest)
+def update_sheet(title, dataframe):
+    try:
+        sheet = spreadsheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        sheet = spreadsheet.add_worksheet(
+            title=title, rows="100000", cols="30"
+        )
+
+    rows = [dataframe.columns.tolist(), *dataframe_to_rows(dataframe)]
+    if sheet.row_count < len(rows) or sheet.col_count < len(rows[0]):
+        sheet.resize(rows=max(sheet.row_count, len(rows)), cols=max(sheet.col_count, len(rows[0])))
+    sheet.update(range_name="A1", values=rows, raw=True)
+    print(f"Updated {title} with {len(dataframe)} FX observations.")
+
+
+update_sheet("FX_WIDE", df_wide)
+publish_csv(df_wide, csv_path)
+print("CSV saved: FX_WIDE.csv")
 
 # ─────────────────────────────────────────
 # LOGGING
