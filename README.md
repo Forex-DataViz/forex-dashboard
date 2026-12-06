@@ -3,6 +3,18 @@ Working web dashboard [Click Here](https://forex-dashboard-carolino-favorada-lav
 
 ---
 
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `Dashboard.py` | Streamlit entry point for the USD/PHP dashboard |
+| `Forex_API_V5.py` | Data refresh entry point for GitHub Actions and local runs |
+| `forex/` | Shared dataset validation, FX dates, forecasting, and Google Sheets utilities |
+| `tests/` | Offline regression tests for FX dates and Google Sheets uploads |
+| `FX_WIDE.csv` | Published dataset used by the dashboard |
+| `MonetaryPolicyDecisions.xlsx` | BSP policy decisions workbook used by the refresh |
+| `.github/workflows/forex_pipeline.yml` | Scheduled and manual data refresh |
+
 ## Requirements
 
 * **Python Script:** `Forex_API_V5.py`

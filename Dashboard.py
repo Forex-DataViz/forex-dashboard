@@ -7,7 +7,7 @@ import plotly.graph_objs as go
 
 from pathlib import Path
 
-from forex_forecast import evaluate_forecast, monthly_features
+from forex.forecast import evaluate_forecast, monthly_features
 
 # =========================================================
 # PAGE CONFIGURATION

@@ -10,9 +10,9 @@ from io import StringIO
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 
-from forex_dataset import COLUMNS, publish_csv, validate_dataset
-from forex_dates import get_latest_date
-from sheets_upload import dataframe_to_rows
+from forex.dataset import COLUMNS, publish_csv, validate_dataset
+from forex.dates import get_latest_date
+from forex.sheets import dataframe_to_rows
 
 start_time = time.perf_counter()
 
