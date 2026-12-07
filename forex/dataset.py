@@ -45,3 +45,98 @@ def publish_csv(frame, destination):
         os.replace(temporary_path, destination)
     finally:
         temporary_path.unlink(missing_ok=True)
+
+
+FX_FILE = "FX_WIDE.csv"
+OBSERVATION_FILE = "FX_OBSERVATIONS.csv"
+MANIFEST_FILE = "FX_DATASET.json"
+
+
+def dataset_manifest(payloads):
+    import hashlib
+    import json
+
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+    return (json.dumps({"schema": 1, "sha256": hashes}, indent=2, sort_keys=True) + "\n").encode()
+
+
+def read_snapshot(directory):
+    """Accept only the exact bytes named by one commit marker."""
+    directory = Path(directory)
+    try:
+        marker = (directory / MANIFEST_FILE).read_bytes()
+        payloads = {name: (directory / name).read_bytes() for name in (FX_FILE, OBSERVATION_FILE)}
+    except OSError as error:
+        raise ValueError("The FX and economic observation snapshot is incomplete.") from error
+    if dataset_manifest(payloads) != marker:
+        raise ValueError("The FX and economic observation snapshot is inconsistent. Retry after publication completes.")
+    return payloads[FX_FILE], payloads[OBSERVATION_FILE]
+
+
+def publish_snapshot(directory, fx, observations, latest, *, upload):
+    """Validate and stage the complete pair before the external write or local commit."""
+    from io import BytesIO
+
+    from forex.indicators import METADATA, validate_observations
+
+    directory = Path(directory)
+    fx = fx.copy()
+    marker_path = directory / MANIFEST_FILE
+    previous = read_snapshot(directory) if marker_path.exists() else None
+    prior_fx = pd.read_csv(BytesIO(previous[0])) if previous else None
+    validate_dataset(fx, latest, prior_fx["Date"] if prior_fx is not None else ())
+    observations = validate_observations(observations)
+    observed = observations.loc[observations["status"].eq("observed")]
+    if set(observed["indicator"]) != set(METADATA):
+        raise ValueError("One or more economic sources returned no observations.")
+
+    if previous:
+        prior = pd.read_csv(BytesIO(previous[1]), dtype={"reference_period": str})
+        keys = ["indicator", "source", "reference_period"]
+        old_keys = pd.MultiIndex.from_frame(prior.loc[prior["status"].eq("observed"), keys])
+        new_keys = pd.MultiIndex.from_frame(observed[keys])
+        if not old_keys.isin(new_keys).all():
+            raise ValueError("A source omitted previously published observations. The refresh was rejected.")
+        prior_end = prior.loc[prior["status"].eq("coverage_end"), "reference_period"].max()
+        new_end = observations.loc[observations["status"].eq("coverage_end"), "reference_period"].max()
+        if isinstance(prior_end, str) and (not isinstance(new_end, str) or new_end < prior_end):
+            raise ValueError("Policy coverage regressed. The refresh was rejected.")
+
+    payloads = {FX_FILE: fx.to_csv(index=False).encode(), OBSERVATION_FILE: observations.to_csv(index=False).encode()}
+    payloads[MANIFEST_FILE] = dataset_manifest(payloads)
+    if previous and all((directory / name).read_bytes() == data for name, data in payloads.items()):
+        return False
+
+    staged = {}
+    originals = {}
+    try:
+        for name, data in payloads.items():
+            destination = directory / name
+            if destination.exists():
+                originals[name] = destination.read_bytes()
+            with NamedTemporaryFile(dir=directory, prefix=".fx-stage-", delete=False) as output:
+                staged[name] = Path(output.name)
+                output.write(data)
+        upload(fx)
+        replaced = []
+        try:
+            for name, path in staged.items():
+                os.replace(path, directory / name)
+                replaced.append(name)
+        except OSError:
+            for name in reversed(replaced):
+                destination = directory / name
+                if name in originals:
+                    with NamedTemporaryFile(dir=directory, prefix=".fx-rollback-", delete=False) as backup:
+                        backup.write(originals[name])
+                    try:
+                        os.replace(backup.name, destination)
+                    finally:
+                        Path(backup.name).unlink(missing_ok=True)
+                else:
+                    destination.unlink(missing_ok=True)
+            raise
+    finally:
+        for path in staged.values():
+            path.unlink(missing_ok=True)
+    return True
