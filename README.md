@@ -38,13 +38,17 @@ The dashboard reads the checked-in [FX_WIDE.csv](FX_WIDE.csv) and displays the l
 | [BSP policy decisions workbook](MonetaryPolicyDecisions.xlsx) | Philippine policy rate | Per decision |
 | [Bangko Sentral ng Pilipinas](https://www.bsp.gov.ph/Statistics/sdds/table12_data.aspx) | Philippine gross international reserves, shown in billions of US dollars | Monthly, with annual observations where available |
 
-The dashboard aligns macroeconomic observations by reference period. Some values may reflect later releases or revisions, so the economic and correlation charts are descriptive. Missing observations remain blank. BSP policy rates are carried forward from their decision dates.
+The dashboard uses [native-period source observations](FX_OBSERVATIONS.csv) for economic analysis. The wide CSV retains the published FX dates and its compatibility schema. Legacy macro fills in the local wide file are excluded from analysis. The sidecar records source, reference period, frequency, original and display units, retrieval date and observation status. Blank publication dates and vintages mean unavailable. Daily storage repetition does not add observations. Unobserved periods remain gaps. The BSP policy state is carried from its effective date within the covered BIS daily series. Workbook decision dates and effective-date evidence are retained independently.
+
+Levels and First differences are descriptive Pearson correlations with at least three paired periods. First differences use adjacent calendar periods only. Coverage in that method refers to the ending periods of the differences. BSP reserves include sparse year-end observations through 2024 and monthly observations thereafter. The reserves chart preserves intervening gaps. Cross-indicator rankings can compare different sample windows and do not establish causation.
 
 ## How the forecasts are evaluated
 
-The random forest model uses completed monthly USD/PHP averages and features derived from prior exchange-rate observations. For each forecast origin, walk-forward evaluation trains the model using outcomes available by that point. The baseline predicts that the monthly rate will stay at the origin month's average.
+Forecast and correlation FX averages require every expected reference-rate date in a completed calendar period. Forecasts use months. Correlations use complete months or complete years according to the indicator. This excludes the initial partial December 1999 and the current period. The TARGET calendar accounts for weekends and settlement holidays. The historical exceptions in `forex/periods.py` were reconciled to the Frankfurter USD/PHP series through 4 December 2026. Outside this checked range, an unexpected publication or closure excludes its period pending calendar review.
 
-The dashboard shows the predicted monthly average, unchanged-rate baseline, and projected difference for either horizon when an estimate is available. It reports mean absolute error in PHP per USD and directional accuracy for the historical forecasts.
+The Random Forest uses the origin month average, previous month average and trailing three-month average. Missing months stay on the calendar grid. At each origin, the training targets must end by that origin. This is verified chronological isolation. Historical publication timestamps and point-in-time vintages are unavailable.
+
+The model and unchanged-rate baseline share origins and observed targets. Rows without a model prediction are excluded for both. MAE and RMSE are in PHP per USD. The signed MAE comparison uses the baseline as denominator. Direction uses the exact sign relative to the origin mean, so unchanged actual outcomes require a prediction of no change. The unchanged-rate baseline always predicts no change, and is reported as an error benchmark.
 
 ## Refresh the data
 
@@ -64,7 +68,11 @@ python Forex_API_V5.py
 
 A local refresh also updates the configured Google Sheet. It can use a local `credentials.json` file when `GOOGLE_CREDENTIALS` is unset. Keep credentials out of commits.
 
-The refresh validates the schema, unique dates, and positive FX rates before publishing. A validation failure leaves the previous CSV in place. To verify a run, check that **Run script** reports a Google Sheets update and `CSV saved: FX_WIDE.csv`. If the CSV changed, **Commit CSV** should show a push to GitHub. Compare the dashboard’s latest FX observation with the last date in the refreshed CSV.
+The refresh validates the FX schema, unique dates, positive rates, indicator metadata, and previously published source coverage before writing. New periods can remain unavailable without being filled. A truncated source series or malformed record aborts the entire refresh. Intentional source withdrawals or historical reclassifications must be reviewed before replacing the prior snapshot.
+
+`FX_DATASET.json` identifies the exact bytes of both CSVs. The refresh stages the pair and replaces the manifest last. The dashboard refuses to load mismatched bytes, and GitHub publishes the three files in one commit. The Google Sheet is an export of the wide CSV and has a separate commit boundary. If export succeeds but local or Git publication fails, reconcile the sheet with the intended snapshot before retrying. A no-change run reports `Snapshot unchanged.` A successful changed run reports `Published FX and indicator snapshot.`
+
+Run the offline regression suite with `python -m unittest discover -s tests`. Dashboard runs and these tests do not need production credentials. The browser receives the locally installed Plotly.js renderer. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## Repository layout
 
@@ -73,8 +81,10 @@ The refresh validates the schema, unique dates, and positive FX rates before pub
 | [Dashboard.py](Dashboard.py) | Streamlit entry point |
 | [Forex_API_V5.py](Forex_API_V5.py) | Data refresh entry point |
 | [forex/](forex/) | Dataset validation, FX dates, forecasting, and Google Sheets utilities |
-| [tests/](tests/) | Offline regression tests for FX dates and Google Sheets payloads |
-| [FX_WIDE.csv](FX_WIDE.csv) | Published dataset |
+| [tests/](tests/) | Offline forecast, statistics, snapshot and mocked publication regression tests |
+| [FX_WIDE.csv](FX_WIDE.csv) | Published daily compatibility dataset |
+| [FX_OBSERVATIONS.csv](FX_OBSERVATIONS.csv) | Native source observations, decision records and provenance |
+| [FX_DATASET.json](FX_DATASET.json) | Hashes for the coordinated published snapshot |
 | [MonetaryPolicyDecisions.xlsx](MonetaryPolicyDecisions.xlsx) | BSP policy decisions |
 | [.github/workflows/forex_pipeline.yml](.github/workflows/forex_pipeline.yml) | GitHub Actions workflow |
 

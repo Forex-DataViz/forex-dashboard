@@ -10,9 +10,11 @@ from io import StringIO
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 
-from forex.dataset import COLUMNS, publish_csv, validate_dataset
+from forex.dataset import COLUMNS, publish_snapshot
 from forex.dates import get_latest_date
 from forex.sheets import dataframe_to_rows
+from forex.indicators import FIELDS, POLICY, RESERVES, observation
+from forex.policy import BIS_URL, effective_policy_rates, policy_observations, read_bis_bulk
 
 start_time = time.perf_counter()
 
@@ -72,9 +74,8 @@ def world_bank(country, indicator, col_name):
             for d in data if d["value"] is not None
         ]).set_index("Year")
 
-    except Exception as e:
-        print(f"Error fetching {col_name}: {e}")
-        return pd.DataFrame()
+    except (requests.RequestException, KeyError, TypeError, ValueError, IndexError):
+        raise RuntimeError(f"Source fetch failed for {col_name}.") from None
 
 GDP_IND = "NY.GDP.MKTP.KD.ZG"
 FDI_IND = "BX.KLT.DINV.CD.WD"
@@ -123,9 +124,8 @@ def get_oil_prices():
 
         return df
 
-    except Exception as e:
-        print(f"Error fetching EIA oil prices: {e}")
-        return pd.DataFrame()
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        raise RuntimeError("EIA source fetch failed.") from None
 
 # ─────────────────────────────────────────
 # FRED US POLICY RATE
@@ -145,8 +145,7 @@ def get_fred(series_id, col_name):
         response = requests.get(url, timeout=30).json()
 
         if "observations" not in response:
-            print(f"No observations for {col_name}: {response.get('error_message', 'unknown error')}")
-            return pd.DataFrame()
+            raise ValueError(f"No observations for {col_name}.")
 
         records = response["observations"]
 
@@ -161,9 +160,8 @@ def get_fred(series_id, col_name):
 
         return df
 
-    except Exception as e:
-        print(f"Error fetching {col_name}: {e}")
-        return pd.DataFrame()
+    except (requests.RequestException, KeyError, TypeError, ValueError, IndexError):
+        raise RuntimeError(f"Source fetch failed for {col_name}.") from None
 
 oil = get_oil_prices()
 us_rate = get_fred("FEDFUNDS", "US_Policy_Rate")
@@ -171,36 +169,12 @@ us_rate = get_fred("FEDFUNDS", "US_Policy_Rate")
 # ─────────────────────────────────────────
 # BSP POLICY RATE
 # ─────────────────────────────────────────
-def get_bsp_policy_rate():
-    print("Fetching BSP Policy Rate from Excel...")
-
-    try:
-        df = pd.read_excel(
-            "MonetaryPolicyDecisions.xlsx",
-            sheet_name="Sheet1",
-            header=1
-        )
-
-        df.columns = ["Date", "Description"]
-        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-        df = df.dropna(subset=["Date"])
-
-        df["PH_Policy_Rate"] = (
-            df["Description"]
-            .str.extract(r'(?:to|at)\s+([\d.]+)\s+percent', expand=False)
-            .astype(float)
-        )
-
-        df = df.dropna(subset=["PH_Policy_Rate"])
-        df = df[["Date", "PH_Policy_Rate"]].set_index("Date").sort_index()
-
-        return df
-
-    except Exception as e:
-        print(f"Error loading BSP policy rate: {e}")
-        return pd.DataFrame()
-
-ph_rate = get_bsp_policy_rate()
+retrieved = pd.Timestamp.now(tz="UTC").date().isoformat()
+bis_response = requests.get(BIS_URL, timeout=90)
+bis_response.raise_for_status()
+policy_rows = policy_observations(
+    "MonetaryPolicyDecisions.xlsx", read_bis_bulk(bis_response.content), retrieved,
+)
 
 # ─────────────────────────────────────────
 # BSP GIR
@@ -276,7 +250,12 @@ def get_bsp_monthly_gir():
                     name="BSP_Gross_International_Reserves",
                 ).sort_index()
                 print(f"Loaded {len(series)} BSP GIR observations through {series.index[-1]:%Y-%m}.")
-                return series.to_frame()
+                frame = series.to_frame()
+                frame.attrs["frequency"] = {
+                    pd.Timestamp(year=year, month=month, day=1): ("Y" if month == 12 and year < 2025 else "M")
+                    for year, month in observations
+                }
+                return frame
 
     raise ValueError("BSP GIR table did not contain recognizable dated reserves observations.")
 
@@ -298,15 +277,23 @@ for series in (oil, us_rate, gir_monthly):
         matched.index = df.index
         df = df.join(matched)
 
-if not ph_rate.empty:
-    df = df.join(ph_rate.reindex(df.index, method="ffill"))
+df[POLICY] = effective_policy_rates(pd.DataFrame(policy_rows, columns=FIELDS), df.index)
+native_rows = list(policy_rows)
+for indicator, series in wb_final.items():
+    native_rows.extend(observation(indicator, year, value, retrieved=retrieved)
+                       for year, value in series.dropna().items())
+for series in (oil, us_rate, gir_monthly):
+    for indicator, values in series.items():
+        native_rows.extend(
+            observation(indicator, date.to_period("M"), value * 1000 if indicator == RESERVES else value,
+                        retrieved=retrieved, frequency=series.attrs.get("frequency", {}).get(date))
+            for date, value in values.dropna().items()
+        )
+native = pd.DataFrame(native_rows, columns=FIELDS)
 
 df_wide = df.rename_axis("Date").reset_index()
 df_wide["Date"] = df_wide["Date"].dt.strftime("%Y-%m-%d")
 
-csv_path = Path("FX_WIDE.csv")
-previous_dates = pd.read_csv(csv_path, usecols=["Date"])["Date"] if csv_path.exists() else ()
-validate_dataset(df_wide, latest, previous_dates)
 df_wide = df_wide[COLUMNS]
 
 # ─────────────────────────────────────────
@@ -321,19 +308,12 @@ scope = [
 
 creds_env = os.environ.get("GOOGLE_CREDENTIALS")
 
-if creds_env:
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(
-        json.loads(creds_env), scope
-    )
-else:
-    creds = ServiceAccountCredentials.from_json_keyfile_name(
-        "credentials.json", scope
-    )
-
-client = gspread.authorize(creds)
-spreadsheet = client.open("PH Forex Dashboard")
-
 def update_sheet(title, dataframe):
+    if creds_env:
+        credentials = ServiceAccountCredentials.from_json_keyfile_dict(json.loads(creds_env), scope)
+    else:
+        credentials = ServiceAccountCredentials.from_json_keyfile_name("credentials.json", scope)
+    spreadsheet = gspread.authorize(credentials).open("PH Forex Dashboard")
     try:
         sheet = spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
@@ -348,9 +328,9 @@ def update_sheet(title, dataframe):
     print(f"Updated {title} with {len(dataframe)} FX observations.")
 
 
-update_sheet("FX_WIDE", df_wide)
-publish_csv(df_wide, csv_path)
-print("CSV saved: FX_WIDE.csv")
+changed = publish_snapshot(Path(__file__).resolve().parent, df_wide, native, latest,
+                           upload=lambda frame: update_sheet("FX_WIDE", frame))
+print("Published FX and indicator snapshot." if changed else "Snapshot unchanged.")
 
 # ─────────────────────────────────────────
 # LOGGING

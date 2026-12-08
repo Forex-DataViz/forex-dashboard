@@ -1,4 +1,8 @@
 from base64 import b64encode
+from functools import lru_cache
+from gzip import compress
+from hashlib import sha256
+from io import BytesIO
 from html import escape
 import json
 from pathlib import Path
@@ -8,10 +12,12 @@ from math import ceil
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+from plotly.offline import get_plotlyjs
 import streamlit as st
 
+from forex.dataset import read_snapshot
 from forex.forecast import evaluate_forecast, monthly_features
+from forex.indicators import POLICY, RESERVES, comparison, correlation_sample, validate_observations
 
 
 TEAL = "#14B8A6"
@@ -117,11 +123,19 @@ def direction(change):
 
 
 @st.cache_data
-def load_data(csv_path, modified_at):
-    frame = pd.read_csv(csv_path)
+def load_data(fx_bytes):
+    frame = pd.read_csv(BytesIO(fx_bytes))
     frame["Date"] = pd.to_datetime(frame["Date"], errors="coerce")
     frame[FX] = pd.to_numeric(frame[FX], errors="coerce")
-    return frame.loc[np.isfinite(frame[FX]) & frame[FX].gt(0)].dropna(subset=["Date"]).sort_values("Date")
+    if (frame["Date"].isna().any() or frame["Date"].duplicated().any()
+            or not (np.isfinite(frame[FX]) & frame[FX].gt(0)).all()):
+        raise ValueError("Exchange rates require unique dates and finite positive values.")
+    return frame.sort_values("Date")
+
+
+@st.cache_data
+def load_observations(data):
+    return validate_observations(pd.read_csv(BytesIO(data), dtype={"reference_period": str}))
 
 
 @st.cache_data(show_spinner=False)
@@ -129,7 +143,7 @@ def backtest_forecast(features, horizon):
     return evaluate_forecast(features, horizon)
 
 
-def show_chart(fig, height=350, hovermode="x unified", interactive=False, **chart_options):
+def style_chart(fig, height, hovermode, interactive):
     fig.update_layout(
         height=height, margin=dict(l=12, r=14, t=fig.layout.margin.t or 22, b=12),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -146,6 +160,8 @@ def show_chart(fig, height=350, hovermode="x unified", interactive=False, **char
                          spikethickness=1, spikecolor="#94A3B8")
     fig.update_yaxes(automargin=True, gridcolor="rgba(148,163,184,.17)")
     fig.for_each_yaxis(lambda axis: axis.update(zeroline=False) if axis.zeroline is None else None)
+def show_chart(fig, height=350, hovermode="x unified", interactive=False, **chart_options):
+    style_chart(fig, height, hovermode, interactive)
     st.plotly_chart(
         fig, width="stretch", theme="streamlit", config={
             "displaylogo": False, "scrollZoom": False,
@@ -178,24 +194,6 @@ def line(frame, column, name, color=TEAL, suffix=""):
     )
 
 
-def period_comparison(frame, column, frequency):
-    pair = frame[["Date", FX, column]].copy()
-    pair[column] = pd.to_numeric(pair[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
-    periods = pair["Date"].dt.to_period(frequency)
-    # For FX, exclude the current incomplete period and any stale final period
-    # whose last observation is more than two weekdays before its usual close.
-    last_dates = pair.groupby(periods)["Date"].max()
-    closing_days = [
-        pd.offsets.BMonthEnd().rollback(period.end_time.normalize())
-        for period in last_dates.index
-    ]
-    complete = last_dates.ge(pd.DatetimeIndex(closing_days) - pd.offsets.BDay(2))
-    complete &= last_dates.index < today.to_period(frequency)
-    means = pair.groupby(periods)[[FX, column]].mean().loc[complete]
-    means.index = means.index.to_timestamp()
-    return means.rename_axis("Date").reset_index()
-
-
 def describe_association(correlation, count, period_name):
     if count < 3 or not np.isfinite(correlation):
         return f"Too few comparable {period_name} observations to summarize an association."
@@ -208,25 +206,50 @@ def describe_association(correlation, count, period_name):
     return f"Across {count} matched {period_name}, {direction} (correlation {correlation:+.2f})."
 
 
+def format_rate(value, *, detailed=False):
+    precision = 3 if detailed else 2
+    return f"₱{value:,.{precision}f}"
+
+
+def format_signed(value, *, precision=2):
+    return f"{value:+,.{precision}f}"
+
+
+def reference_freshness(observation, current_date):
+    age = (current_date - observation).days
+    if age < 0:
+        return "Observation dated ahead of today"
+    # Weekdays are expected publication days. Allow one weekday for timing
+    # or a single holiday. This is not a publisher holiday calendar.
+    missed = len(pd.bdate_range(observation + pd.Timedelta(days=1), current_date))
+    status = "Stale reference rate" if missed > 1 else "Recent observation"
+    if age > 0:
+        status += f" · {age} calendar {'day' if age == 1 else 'days'} ago"
+    return status
+
+
 def show_today(frame):
     latest = frame.iloc[-1]
     last_date, rate = latest["Date"], latest[FX]
     recent = frame.loc[frame["Date"] >= last_date - pd.Timedelta(days=30)]
+    local_today = pd.Timestamp.now(tz="Asia/Manila").tz_localize(None).normalize()
+    freshness = reference_freshness(last_date, local_today)
     previous = frame[FX].iloc[-2] if len(frame) > 1 else None
     change_label, tone = "Previous observation unavailable", "flat"
     if previous is not None:
         change = rate - previous
         symbol, meaning, tone = direction(round(change, 2))
-        change_label = f"{symbol} ₱{abs(change):.2f} ({change / previous:+.2%}) · {meaning}"
+        change_label = f"{symbol} {format_signed(change)} PHP ({change / previous:+.2%}) · {meaning}"
 
     with st.container(key="peso_hero_panel"):
         left, right = st.columns(2, vertical_alignment="center")
         left.html(f"""
             <div class="peso-hero">
-              <p class="peso-unit">USD/PHP · Philippine pesos per US dollar</p>
-              <p class="peso-rate">₱{rate:,.2f}</p>
+              <p class="peso-unit">Latest available USD/PHP reference rate · Pesos per US dollar</p>
+              <p class="peso-rate">{format_rate(rate)}</p>
               <p class="peso-signal {tone}">{change_label}</p>
-              <p class="peso-date">{last_date:%d %b %Y} · Frankfurter reference rate</p>
+              <p class="peso-date">{last_date:%d %b %Y} · Frankfurter</p>
+              <p class="peso-freshness">{freshness}</p>
             </div>
         """)
         with right:
@@ -245,7 +268,7 @@ def show_today(frame):
             spark.update_xaxes(visible=False, fixedrange=True)
             spark.update_yaxes(visible=False, fixedrange=True, range=[floor, recent[FX].max() + .12])
             st.plotly_chart(spark, config={"displayModeBar": False}, width="stretch")
-            st.html('<p class="peso-unit spark-caption">Last 30 calendar days</p>')
+            st.html(f'<p class="peso-unit spark-caption">{recent["Date"].iloc[0]:%d %b %Y} – {last_date:%d %b %Y}</p>')
 
     previous_month = frame.loc[frame["Date"] <= last_date - pd.Timedelta(days=30)]
     monthly = ("Change over about a month", "Unavailable", "Earlier observation required", "flat")
@@ -262,54 +285,65 @@ def show_today(frame):
         <div class="peso-kpis overview-kpis">
           <div class="peso-kpi"><span>{label}</span><strong class="{tone}">{value}</strong><small>{detail}</small></div>
           <div class="peso-kpi"><span>30-day range</span>
-            <div class="peso-range" role="img" aria-label="Current ₱{rate:,.2f}, low ₱{low:,.2f}, high ₱{high:,.2f}">
+            <div class="peso-range" role="img" aria-label="Current {format_rate(rate)}, low {format_rate(low)}, high {format_rate(high)}">
                 <span class="peso-range-marker" style="left:{position:.4f}%"></span>
             </div>
-            <div class="peso-range-labels"><small>Low ₱{low:,.2f}</small><small>High ₱{high:,.2f}</small></div>
+            <div class="peso-range-labels"><small>Low {format_rate(low)}</small><small>High {format_rate(high)}</small></div>
           </div>
-          <div class="peso-kpi"><span>30-day average</span><strong>₱{recent[FX].mean():,.2f}</strong>
+          <div class="peso-kpi"><span>30-day average</span><strong>{format_rate(recent[FX].mean())}</strong>
             <small>{len(recent)} published observations</small></div>
         </div>
     """)
 
-    st.markdown(
-        "**Forecast takeaway.** In backtests using data through October 2026, assuming the peso–dollar "
-        "rate stayed unchanged produced smaller average errors than the model at both the one- and "
-        "two-month horizons."
-    )
+    features = monthly_features(frame, as_of=today.date())
+    candidate = features.dropna()
+    if not candidate.empty:
+        st.caption(f"Latest eligible forecast input: {candidate.index[-1]:%B %Y}. "
+                       "Run a forecast to see its evaluated window and unchanged-rate comparison.")
 
     chart_frame = st.container(key="exchange_chart_frame")
-    with chart_frame, st.container(key="exchange_toolbar"):
-        title, controls, fullscreen = st.columns([1.45, 1.15, .53], vertical_alignment="center", gap="small")
-        title.header("Exchange-rate history", anchor="exchange-rate-history")
-        selected = controls.segmented_control(
+    with chart_frame:
+        st.header("Exchange-rate history", anchor="exchange-rate-history")
+    with chart_frame, filter_toolbar("exchange_toolbar"):
+        selected = st.segmented_control(
             "Chart date range", list(RANGES), default="3M", label_visibility="collapsed",
         ) or "3M"
-        fullscreen_slot = fullscreen.empty()
+        fullscreen_slot = st.empty()
     months = RANGES[selected]
     history = frame.assign(change=frame[FX].diff(), percent=frame[FX].pct_change(fill_method=None) * 100)
     visible = history if months is None else history.loc[history["Date"] >= last_date - pd.DateOffset(months=months)]
     fig = go.Figure()
-    trace = line(visible, FX, "USD/PHP")
+    trace = line(history, FX, "USD/PHP")
     trace.update(
         customdata=[
-            f"Prior observation: {row.change:+.2f} PHP ({row.percent:+.2f}%)"
+            f"Prior observation: {format_signed(row.change)} PHP ({row.percent:+.2f}%)"
             if pd.notna(row.change) else "Previous observation unavailable"
-            for row in visible.itertuples()
+            for row in history.itertuples()
         ],
         hovertemplate="%{x|%d %b %Y}<br>₱%{y:,.2f}<br>%{customdata}<extra></extra>",
         showlegend=False,
     )
-    floor = shaded_rate(fig, visible, trace)
+    shaded_rate(fig, history, trace)
     fig.add_hline(y=rate, line_dash="dot", line_width=1, line_color=TEAL)
     fig.add_trace(go.Scatter(x=[last_date], y=[rate], mode="markers", marker=dict(color=TEAL, size=8),
                              showlegend=False, hoverinfo="skip"))
     fig.add_annotation(xref="paper", x=0.99, xanchor="right", y=rate, yshift=12,
-                       text=f"₱{rate:.2f}", showarrow=False, bgcolor="#0F766E",
+                       text=format_rate(rate), showarrow=False, bgcolor="#0F766E",
                        font=dict(color="white"), borderpad=3)
-    fig.update_yaxes(side="right", title_text=FX_UNIT, tickprefix="₱", tickformat=".2f", rangemode="normal",
-                     range=[floor, visible[FX].max() + max((visible[FX].max() - floor) * .10, .12)])
-    fig.update_xaxes(nticks=7)
+    views = {}
+    x_padding = pd.Timedelta(days=2)
+    for label, count in RANGES.items():
+        start = history["Date"].iloc[0] if count is None else last_date - pd.DateOffset(months=count)
+        values = history.loc[history["Date"] >= start, FX]
+        low, high = values.min(), values.max()
+        floor = low - max((high - low) * .12, .1)
+        views[label] = {
+            "x": [start.isoformat(), (last_date + x_padding).isoformat()],
+            "y": [floor, high + max((high - floor) * .10, .12)],
+        }
+    fig.update_yaxes(side="right", title_text=FX_UNIT, tickprefix="₱", tickformat=".2f", rangemode="normal")
+    fig.update_xaxes(type="date", nticks=7)
+    style_chart(fig, 365, "closest", True)
     fullscreen_slot.html("""
             <button class="chart-fullscreen" id="exchange-fullscreen" type="button" aria-expanded="false">
                 <span aria-hidden="true">⛶</span> Fullscreen chart
@@ -351,12 +385,82 @@ def show_today(frame):
                     chart.addEventListener("fullscreenchange", () => update(document.fullscreenElement === chart));
                 })();
             </script>
-        """, unsafe_allow_javascript=True)
+        """, width="content", unsafe_allow_javascript=True)
     with chart_frame:
-        show_chart(fig, height=365, hovermode="closest", interactive=True)
+        chart = (
+            '<div id="exchange-viewport" role="group" aria-label="USD/PHP exchange-rate history" '
+            f'data-views="{escape(json.dumps(views), quote=True)}">'
+            '<p class="plot-status" role="status">Loading exchange-rate history…</p></div>'
+        )
+        script = Path(__file__).with_name(".streamlit").joinpath("exchange-viewport.js").read_text()
+        st.html(chart + f"<script>(() => {{const figure = {fig.to_json()};\n{script}}})();</script>",
+                unsafe_allow_javascript=True)
     st.caption(f"A rising rate means one US dollar buys more pesos. {SOURCE}")
 
     show_exchange_table(visible)
+
+
+def analysis_expander(label, key, icon):
+    return st.expander(label, key=key, icon=f":material/{icon}:", type="compact", on_change="rerun")
+
+
+def filter_toolbar(key):
+    return st.container(key=key, horizontal=True, vertical_alignment="bottom", gap="small")
+
+
+def analysis_table(key, label, columns, rows, numeric=(), newest_first=False):
+    headers = "".join(
+        f'<th scope="col" class="{"numeric" if index in numeric else ""}"'
+        f'{" aria-sort=descending" if newest_first and index == 0 else ""}>'
+        f'<button type="button">{escape(column)}<span aria-hidden="true"></span></button></th>'
+        for index, column in enumerate(columns)
+    )
+    body = "".join(
+        "<tr>" + "".join(
+            f'<td class="{"numeric" if index in numeric else ""} {escape(tone)}"'
+            + (f' data-value="{escape(str(value), quote=True)}"' if value is not None else "")
+            + f'>{escape(display)}</td>'
+            for index, (display, value, tone) in enumerate(row)
+        ) + "</tr>"
+        for row in rows
+    )
+    st.html(f"""
+        <div id="{key}" class="analysis-table" role="region" aria-label="{escape(label)}" tabindex="0">
+            <table aria-label="{escape(label)}">
+                <thead><tr>{headers}</tr></thead><tbody>{body}</tbody>
+            </table>
+        </div>
+        <script>
+        (() => {{
+            const region = document.getElementById("{key}");
+            if (!region) return;
+            const table = region.querySelector("table");
+            const body = table.tBodies[0];
+            const headers = [...table.tHead.rows[0].cells];
+            const originalRows = [...body.rows];
+            const collator = new Intl.Collator(undefined, {{numeric: true}});
+            headers.forEach((header, column) => {{
+                header.querySelector("button").onclick = () => {{
+                    const ascending = header.getAttribute("aria-sort") !== "ascending";
+                    const sorted = [...originalRows].sort((first, second) => {{
+                        const a = first.cells[column].dataset.value;
+                        const b = second.cells[column].dataset.value;
+                        if (a === undefined || b === undefined) {{
+                            return Number(a === undefined) - Number(b === undefined);
+                        }}
+                        const order = Number.isFinite(Number(a)) && Number.isFinite(Number(b))
+                            ? Number(a) - Number(b) : collator.compare(a, b);
+                        return ascending ? order : -order;
+                    }});
+                    headers.forEach(cell => cell.removeAttribute("aria-sort"));
+                    header.setAttribute("aria-sort", ascending ? "ascending" : "descending");
+                    body.append(...sorted);
+                    region.scrollTop = 0;
+                }};
+            }});
+        }})();
+        </script>
+    """, unsafe_allow_javascript=True)
 
 
 def show_exchange_table(rates):
@@ -364,164 +468,41 @@ def show_exchange_table(rates):
     ordered = rates.sort_values("Date", ascending=False)
     exported = ordered[["Date", FX]].rename(columns={FX: FX_UNIT})
     exported["Date"] = exported["Date"].dt.strftime("%Y-%m-%d")
-    payload = b64encode(exported.to_csv(index=False).encode()).decode()
     rows = []
     for date, rate, change, percent in ordered[["Date", FX, "change", "percent"]].itertuples(index=False, name=None):
-        if pd.isna(change) or pd.isna(percent):
-            movement, tone = "—", "flat"
-        else:
-            movement = f"{change:+.3f} ({percent:+.2f}%)"
+        movement = percentage = ("—", None, "")
+        if pd.notna(change) and pd.notna(percent):
             _, _, tone = direction(change)
-        rows.append(
-            f'<tr><td>{date:%Y-%m-%d}</td><td>{rate:,.3f}</td>'
-            f'<td class="daily-change {tone}">{movement}</td></tr>'
-        )
-    table = (
-        '<table aria-label="Published exchange-rate observations">'
-        '<thead><tr><th scope="col">Date</th><th scope="col">Rate (PHP)</th>'
-        '<th scope="col">Daily change</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table>'
-    )
-    st.html(f"""
-        <section class="exchange-data">
-          <details><summary>View exchange-rate data</summary>
-            <div class="exchange-table" role="region" aria-label="Scrollable exchange-rate data" tabindex="0">{table}</div>
-          </details>
-          <button id="exchange-csv" type="button" data-csv="{payload}">Download CSV</button>
-        </section>
-        <script>
-            (() => {{
-                const button = document.getElementById("exchange-csv");
-                button.onclick = () => {{
-                    const bytes = Uint8Array.from(atob(button.dataset.csv), char => char.charCodeAt(0));
-                    const url = URL.createObjectURL(new Blob([bytes], {{type: "text/csv;charset=utf-8"}}));
-                    const link = document.createElement("a");
-                    link.href = url;
-                    link.download = "usd-php.csv";
-                    link.click();
-                    setTimeout(() => URL.revokeObjectURL(url), 1000);
-                }};
-            }})();
-        </script>
-    """, unsafe_allow_javascript=True)
+            arrow = {"higher": "↑", "lower": "↓", "flat": "•"}[tone]
+            movement = (f"{arrow} {change:+.3f}", change, tone)
+            percentage = (f"{percent:+.2f}%", percent, tone)
+        rows.append(((f"{date:%Y-%m-%d}", f"{date:%Y%m%d}", ""), (f"{rate:,.3f}", rate, ""), movement, percentage))
+    with analysis_expander("View exchange-rate data", "analysis_exchange", "table_chart"):
+        st.download_button("Download CSV", exported.to_csv(index=False), file_name="usd-php.csv",
+                           mime="text/csv", icon=":material/download:", on_click="ignore", key="exchange_csv")
+        analysis_table("exchange-table", "Published exchange-rate observations",
+                       ("Date", "Rate (PHP)", "Daily Change (PHP)", "Change (%)"),
+                       rows, numeric=(1, 2, 3), newest_first=True)
 
 
 def show_history(frame):
     st.header("Historical timeline", anchor="historical-timeline")
     st.write("Select a period to see how the exchange rate moved around it.")
-    event = st.session_state.get("history_event", "Global financial crisis")
-    with st.container(key="timeline_controls"):
-        for label, (start_date, _, _) in HISTORICAL_PERIODS.items():
-            st.button(
-                start_date[:4], key=f"timeline_{start_date[:4]}",
-                type="primary" if label == event else "secondary",
-                on_click=st.session_state.update, args=({"history_event": label},),
-            )
+    history_selection(frame)
+    show_history_chart(frame)
     titles = escape(json.dumps([f"{date[:4]} · {label}" for label, (date, _, _) in HISTORICAL_PERIODS.items()]), quote=True)
-    st.html(f"""<div id="timeline-tooltip" data-titles="{titles}" role="tooltip" hidden></div>
-    <script>
-      (() => {{
-        let attempts = 0;
-        const attach = () => {{
-        const track = document.querySelector('.st-key-timeline_controls');
-        const tooltip = document.getElementById('timeline-tooltip');
-        const buttons = [...(track?.querySelectorAll('button') || [])];
-        if (!tooltip || buttons.length !== 10) {{
-            if (++attempts < 60) requestAnimationFrame(attach);
-            return;
-        }}
-        const titles = JSON.parse(tooltip.dataset.titles);
-        buttons.forEach((button, index) => {{
-            button.setAttribute('aria-label', titles[index]);
-            const show = () => {{
-                tooltip.textContent = titles[index];
-                tooltip.hidden = false;
-                const rect = button.getBoundingClientRect();
-                const center = Math.min(innerWidth - tooltip.offsetWidth / 2 - 8,
-                    Math.max(tooltip.offsetWidth / 2 + 8, rect.left + rect.width / 2));
-                tooltip.style.left = center + 'px';
-                tooltip.style.top = (rect.top - 8) + 'px';
-            }};
-            const hide = () => {{ tooltip.hidden = true; }};
-            button.onmouseenter = button.onfocus = show;
-            button.onmouseleave = button.onblur = hide;
-        }});
-        track.onscroll = () => {{ tooltip.hidden = true; }};
-        const selected = track.querySelector('button[kind="primary"]');
-        if (selected) {{
-            const offset = selected.getBoundingClientRect().left - track.getBoundingClientRect().left;
-            track.scrollLeft += offset - (track.clientWidth - selected.offsetWidth) / 2;
-        }}
-        }};
-        requestAnimationFrame(attach);
-      }})();
-    </script>""", unsafe_allow_javascript=True)
-    start_text, end_text, description = HISTORICAL_PERIODS[event]
-    start, end = pd.Timestamp(start_text), pd.Timestamp(end_text)
-    window = frame.loc[frame["Date"].between(start, end)]
-    nearby = frame.loc[frame["Date"].between(start - pd.Timedelta(days=30), end + pd.Timedelta(days=30))]
-    summary, figures = st.columns([2, 3], vertical_alignment="center")
-    summary.subheader(event)
-    summary.write(description)
-    summary.caption(f"{start:%d %b %Y} – {end:%d %b %Y}")
-    if not window.empty:
-        first, last = window.iloc[0], window.iloc[-1]
-        peak = window.loc[window[FX].idxmax()]
-        delta = last[FX] / first[FX] - 1
-        symbol, meaning, tone = direction(round(delta, 4))
-        with figures:
-            metric_cards([
-                ("Start rate", f"₱{first[FX]:,.3f}", f"{first['Date']:%d %b %Y}", ""),
-                ("Peak rate", f"₱{peak[FX]:,.3f}", f"{peak['Date']:%d %b %Y}", ""),
-                ("Net change", f"{symbol} {delta:+.2%}" if len(window) > 1 else "Unavailable",
-                 meaning if len(window) > 1 else "One observation", tone),
-            ])
-    if nearby.empty:
-        st.info("No exchange-rate observations are available around this period.")
-    else:
-        fig = go.Figure()
-        rate_line = line(nearby, FX, "USD/PHP", TEAL)
-        rate_line.update(hovertemplate="%{x|%b %d, %Y} — ₱%{y:,.3f}<extra></extra>")
-        baseline = shaded_rate(fig, nearby, rate_line)
-        fig.add_vrect(x0=start, x1=end, fillcolor="rgba(34,179,165,0.13)", line_width=0, layer="below")
-        for boundary in (start, end):
-            fig.add_vline(x=boundary, line_color="#39A79D", line_dash="dash", line_width=1)
-        if not window.empty:
-            trough = window.loc[window[FX].idxmin()]
-            for label, observation in (("Start", first), ("Peak", peak), ("Low", trough), ("End", last)):
-                fig.add_trace(go.Scatter(
-                    x=[observation["Date"]], y=[observation[FX]], mode="markers", showlegend=False,
-                    marker=dict(color=TEAL, size=7, line=dict(color="#0F172A", width=1)),
-                    hovertemplate=f"{label}: %{{x|%b %d, %Y}} — ₱%{{y:,.3f}}<extra></extra>",
-                ))
-            if first["Date"] != peak["Date"]:
-                fig.add_annotation(
-                    x=first["Date"], y=first[FX], text="Start", showarrow=True,
-                    arrowhead=0, arrowcolor="#39A79D", ay=24, ax=0,
-                    **event_annotation_style(),
-                )
-            fig.add_annotation(
-                x=peak["Date"], y=peak[FX], text=f"{peak['Date']:%b %d} · Peak ₱{peak[FX]:,.2f}",
-                showarrow=True, arrowhead=0, arrowcolor="#39A79D", ax=0, ay=-22,
-                **event_annotation_style(),
-                xanchor="left" if peak["Date"] <= nearby["Date"].iloc[len(nearby)//2] else "right", xshift=4,
-            )
-        fig.update_yaxes(
-            title_text=FX_UNIT, tickprefix="₱", tickformat=".0f",
-            dtick=max(1, ceil((nearby[FX].max() - baseline) / 5)),
-            gridcolor="rgba(128,150,177,0.10)",
-            range=[baseline, nearby[FX].max() + max((nearby[FX].max() - baseline) * 0.24, 0.35)],
-        )
-        fig.update_xaxes(showgrid=False)
-        show_chart(fig, height=385, hovermode="closest")
+    st.html(f'<div id="timeline-tooltip" data-titles="{titles}" role="tooltip" aria-hidden="true"></div>')
+    timeline_script = Path(__file__).with_name(".streamlit").joinpath("timeline.js").read_text()
+    st.html(f"<script>{timeline_script}</script>", unsafe_allow_javascript=True)
     st.caption("Shading marks the selected dates. It does not isolate the event’s effect on the exchange rate.")
 
-    with st.expander("Longer-term trends and volatility"):
+    with analysis_expander("Longer-term trends and volatility", "analysis_trends", "show_chart"):
         trends = frame.assign(
             average=frame[FX].rolling(30).mean(),
             volatility=frame[FX].pct_change(fill_method=None).rolling(30).std() * 100,
         )
-        selected_range = st.segmented_control("Trend range", ("1Y", "5Y", "All"), default="All") or "All"
+        with filter_toolbar("trend_toolbar"):
+            selected_range = st.segmented_control("Trend range", ("1Y", "5Y", "All"), default="All") or "All"
         if selected_range != "All":
             trends = trends.loc[trends["Date"] >= frame["Date"].iloc[-1] - pd.DateOffset(months=RANGES[selected_range])]
         average = line(trends, "average", "30-observation average", INDIGO)
@@ -554,10 +535,220 @@ def show_history(frame):
             show_chart(fig, height=250)
 
 
-def show_context(frame):
+@st.fragment
+def history_selection(frame):
+    event = st.session_state.get("history_event", "Global financial crisis")
+    with st.container(key="timeline_controls"):
+        for label, (start_date, _, _) in HISTORICAL_PERIODS.items():
+            st.button(
+                start_date[:4], key=f"timeline_{start_date[:4]}",
+                type="primary" if label == event else "secondary",
+                on_click=st.session_state.update, args=({"history_event": label},),
+            )
+    st.html('<p id="timeline-navigation-status" class="timeline-status" role="status"></p>')
+    with st.container(key="history_stage"):
+        show_history_event(frame, event)
+    start, end, _ = HISTORICAL_PERIODS[event]
+    observations = frame.loc[frame["Date"].between(start, end)]
+    details = analysis_expander("View historical event observations", "timeline_observations", "table_chart")
+    with details:
+        if details.open:
+            rows = [
+                ((f"{date:%d %b %Y}", f"{date:%Y%m%d}", ""), (f"{rate:,.3f}", rate, ""))
+                for date, rate in observations[["Date", FX]].itertuples(index=False, name=None)
+            ]
+            analysis_table("timeline-observation-table", f"{event} · published daily reference rates",
+                           ("Date", "USD/PHP (pesos per US dollar)"), rows, numeric=(1,))
+
+
+def show_history_event(frame, event):
+    start_text, end_text, description = HISTORICAL_PERIODS[event]
+    start, end = pd.Timestamp(start_text), pd.Timestamp(end_text)
+    window = frame.loc[frame["Date"].between(start, end)]
+    metrics = [(label, None, "—", "Unavailable", "", "") for label in
+               ("Start rate", "Peak rate", "Lowest rate", "Ending rate", "Net change")]
+    if not window.empty:
+        first, last = window.iloc[0], window.iloc[-1]
+        peak = window.loc[window[FX].idxmax()]
+        trough = window.loc[window[FX].idxmin()]
+        delta = last[FX] / first[FX] - 1
+        symbol, meaning, tone = direction(round(delta, 4))
+        metrics[:4] = [
+            (label, row[FX], format_rate(row[FX], detailed=True), f"{row['Date']:%d %b %Y}", "", "")
+            for label, row in zip(("Start rate", "Peak rate", "Lowest rate", "Ending rate"), (first, peak, trough, last))
+        ]
+        metrics[4] = (
+            "Net change", delta * 100 if len(window) > 1 else None,
+            f"{delta:+.2%}" if len(window) > 1 else "—",
+            meaning if len(window) > 1 else "One observation", tone,
+            symbol if len(window) > 1 else "",
+        )
+    cards = "".join(
+        f'<div class="peso-kpi timeline-kpi"><span>{label}</span>'
+        f'<strong class="{tone}" data-number="{value if value is not None else ""}">'
+        f'<span class="timeline-direction" aria-hidden="true">{symbol}</span>'
+        f'<span class="timeline-number" aria-hidden="true">{display}</span>'
+        f'<span class="peso-visually-hidden">{display}</span></strong><small>{detail}</small></div>'
+        for label, value, display, detail, tone, symbol in metrics
+    )
+    st.html(f"""
+        <div class="timeline-event" data-year="{start.year}">
+            <div class="timeline-summary">
+                <h3>{escape(event)}</h3><p>{escape(description)}</p>
+                <small>{start:%d %b %Y} – {end:%d %b %Y}</small>
+            </div>
+            <div class="peso-kpis timeline-kpis">{cards}</div>
+        </div>
+    """)
+
+
+def show_history_chart(frame):
+    """Render a single observed series so viewport changes never interpolate rates."""
+    views = {}
+    for start_text, end_text, _ in HISTORICAL_PERIODS.values():
+        start, end = pd.Timestamp(start_text), pd.Timestamp(end_text)
+        left, right = start - pd.Timedelta(days=30), end + pd.Timedelta(days=30)
+        nearby = frame.loc[frame["Date"].between(left, right)]
+        window = nearby.loc[nearby["Date"].between(start, end)]
+        rates = nearby[FX] if not nearby.empty else frame[FX]
+        low, high = rates.min(), rates.max()
+        floor = low - max((high - low) * .12, .1)
+        ceiling = high + max((high - floor) * .24, .35)
+        annotations = []
+        markers = []
+        if not window.empty:
+            first, last = window.iloc[0], window.iloc[-1]
+            peak, trough = window.loc[window[FX].idxmax()], window.loc[window[FX].idxmin()]
+            markers = [(label, row["Date"].isoformat(), float(row[FX])) for label, row in
+                       (("Start", first), ("Peak", peak), ("Low", trough), ("End", last))]
+            for label, row in (("Start", first), ("Peak", peak)):
+                if label == "Start" and first["Date"] == peak["Date"]:
+                    continue
+                annotations.append(dict(
+                    x=row["Date"].isoformat(), y=float(row[FX]),
+                    text="Start" if label == "Start" else f"Peak ₱{row[FX]:,.2f}",
+                    showarrow=True, arrowhead=0, arrowcolor="#39A79D", ay=24 if label == "Start" else -22,
+                    **event_annotation_style(),
+                ))
+        views[str(start.year)] = dict(
+            x=[left.isoformat(), right.isoformat()], y=[float(floor), float(ceiling)],
+            window=[start.isoformat(), end.isoformat()], annotations=annotations, markers=markers,
+            dtick=max(1, ceil((high - floor) / 5)),
+        )
+
+    # Keep this figure's HTML constant across widget reruns. The client
+    # applies the selected fragment state when the persistent chart mounts.
+    year = HISTORICAL_PERIODS["Global financial crisis"][0][:4]
+    initial = views[year]
+    dates = frame["Date"].dt.strftime("%Y-%m-%d").tolist()
+    trace = go.Scatter(
+        x=dates, y=frame[FX].tolist(), mode="lines", name="USD/PHP", line=dict(color=TEAL, width=2.5),
+        fill="tozeroy", fillgradient=dict(type="vertical", colorscale=[
+            [0, "rgba(20,184,166,0)"], [1, "rgba(20,184,166,.27)"],
+        ]), hovertemplate="%{x|%b %d, %Y} — ₱%{y:,.3f}<extra>USD/PHP</extra>",
+    )
+    markers = go.Scatter(
+        x=[row[1] for row in initial["markers"]], y=[row[2] for row in initial["markers"]],
+        text=[row[0] for row in initial["markers"]], mode="markers", showlegend=False,
+        marker=dict(color=TEAL, size=7, line=dict(color="#0F172A", width=1)),
+        hovertemplate="%{text}: %{x|%b %d, %Y} — ₱%{y:,.3f}<extra></extra>",
+    )
+    fig = go.Figure([trace, markers])
+    start, end = initial["window"]
+    fig.add_vrect(x0=start, x1=end, fillcolor="rgba(34,179,165,0.13)", line_width=0, layer="below")
+    for boundary in (start, end):
+        fig.add_vline(x=boundary, line_color="#39A79D", line_dash="dash", line_width=1)
+    fig.update_layout(
+        height=385, margin=dict(l=12, r=14, t=22, b=24), showlegend=False, dragmode=False,
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", template="none",
+        font=dict(family="Inter, system-ui, sans-serif", size=12, color=CHART_LABEL["font_color"]),
+        hovermode="closest", hoverlabel=CHART_LABEL, annotations=initial["annotations"],
+    )
+    fig.update_xaxes(type="date", range=initial["x"], showgrid=False, showspikes=True,
+                     spikemode="across", spikesnap="cursor", spikecolor="#94A3B8", spikethickness=1)
+    fig.update_yaxes(title_text=FX_UNIT, tickprefix="₱", tickformat=".0f", range=initial["y"],
+                     dtick=initial["dtick"], gridcolor="rgba(148,163,184,.17)", zeroline=False,
+                     automargin=True, showspikes=True, spikemode="across", spikesnap="cursor",
+                     spikecolor="#94A3B8", spikethickness=1)
+    chart = (
+        f'<div class="st-key-history_chart" id="history-viewport" role="group" '
+        f'aria-label="Historical USD/PHP chart" data-year="{year}" '
+        f'data-views="{escape(json.dumps(views), quote=True)}">'
+        '<p class="plot-status" role="status">Loading historical chart…</p></div>'
+    )
+    st.html(chart + f"""
+        <script>
+        (() => {{
+            const chart = document.getElementById("history-viewport");
+            if (!chart || chart.plotReady) return;
+            chart.plotReady = (window.pesoPlotlyReady || new Promise(resolve =>
+                window.addEventListener("peso-plotly-ready", () => resolve(window.pesoPlotlyReady), {{once: true}})
+            )).then(async plotly => {{
+                if (!chart.isConnected) return null;
+                const figure = {fig.to_json()};
+                const latest = chart.dataset.targetYear
+                    || document.querySelector(".timeline-event")?.dataset.year || chart.dataset.year;
+                const view = JSON.parse(chart.dataset.views)[latest];
+                if (view) {{
+                    figure.layout.xaxis.range = view.x;
+                    Object.assign(figure.layout.yaxis, {{range: view.y, dtick: view.dtick}});
+                    figure.layout.annotations = view.annotations;
+                    const [start, end] = view.window;
+                    [[start, end], [start, start], [end, end]].forEach(([x0, x1], i) =>
+                        Object.assign(figure.layout.shapes[i], {{x0, x1}}));
+                    ["text", "x", "y"].forEach((key, i) => {{
+                        figure.data[1][key] = view.markers.map(row => row[i]);
+                    }});
+                    chart.dataset.year = latest;
+                }}
+                chart.replaceChildren();
+                await plotly.newPlot(chart, figure.data, figure.layout, {{
+                    responsive: true, displayModeBar: false, scrollZoom: false,
+                }});
+                return plotly;
+            }}).catch(error => {{
+                console.error("Historical chart initialization:", error);
+                if (chart.isConnected) {{
+                    const status = document.createElement("p");
+                    status.className = "plot-status";
+                    status.setAttribute("role", "status");
+                    status.textContent = "Historical chart unavailable. Reload to retry, or use the event observations table.";
+                    chart.replaceChildren(status);
+                }}
+                return null;
+            }});
+        }})();
+        </script>
+    """, unsafe_allow_javascript=True)
+
+
+correlation_ranking_component = st.components.v2.component(
+    "correlation_ranking",
+    html="""
+        <div class="correlation-ranking" role="group" aria-label="Historical correlation ranking">
+            <div class="correlation-ranking-body">
+                <div class="correlation-plot-area" aria-hidden="true">
+                    <div class="correlation-plot-grid"><i></i><i></i><i></i><i></i><i></i></div>
+                </div>
+                <div class="correlation-rows"></div>
+                <p class="correlation-empty" hidden>No correlations are available at this frequency.</p>
+            </div>
+            <div class="correlation-axis correlation-plot-area" aria-hidden="true">
+                <div class="correlation-axis-ticks"><span>−1</span><span>−0.5</span><span>0</span><span>+0.5</span><span>+1</span></div>
+                <div class="correlation-axis-title">Correlation</div>
+            </div>
+            <div class="correlation-tooltip" hidden aria-hidden="true"></div>
+        </div>
+    """,
+    js=Path(__file__).with_name(".streamlit").joinpath("correlations.js").read_text(),
+    isolate_styles=False,
+)
+
+
+def show_context(frame, observations):
     st.header("Economic indicators", anchor="economic-indicators")
     st.write("See how the peso moved alongside economic indicators for the Philippines and the United States.")
-    available = [column for column in INDICATORS if column in frame and frame[column].notna().any()]
+    available = [column for column in INDICATORS if column in set(observations["indicator"])]
     if not available:
         st.info("Economic indicators are unavailable for this dataset.")
         return
@@ -566,71 +757,153 @@ def show_context(frame):
         name: [column for column in columns if column in available]
         for name, columns in INDICATOR_CATEGORIES.items()
     }
-    group, series = st.columns(2)
-    category = group.selectbox(
-        "Indicator category", [name for name, values in categories.items() if values],
-        key="indicator_category",
-    )
-    selected = series.selectbox(
-        "Series", categories[category], format_func=lambda key: INDICATORS[key][0],
-        key=f"indicator_{category}",
-    )
-    label, frequency, unit, explanation, source = INDICATORS[selected]
-    st.markdown(explanation)
-    periods = period_comparison(frame, selected, frequency)
-    comparison = periods.dropna(subset=[FX, selected])
-    if comparison.empty:
-        st.info("No completed periods have both an exchange rate and an observation for this indicator.")
-        return
-    period_name = "years" if frequency == "Y" else "months"
-    chart_data = periods.loc[periods["Date"].between(comparison["Date"].min(), comparison["Date"].max())].copy()
-    if selected.endswith("_FDI"):
-        chart_data[selected] /= 1_000_000_000
-
-    latest_pair = chart_data.loc[chart_data[selected].notna()].iloc[-1]
-    selected_period = latest_pair["Date"].strftime("%Y" if frequency == "Y" else "%B %Y")
-    coefficient = comparison[FX].corr(comparison[selected]) if len(comparison) >= 3 else np.nan
-    metric_cards([
-        ("Latest matched value", f"{latest_pair[selected]:,.2f} {unit}", selected_period, ""),
-        ("Correlation with USD/PHP", f"{coefficient:+.2f}" if np.isfinite(coefficient) else "Unavailable",
-         "Historical association", ""),
-        ("Matched periods", str(len(comparison)), "Annual" if frequency == "Y" else "Monthly", ""),
-    ])
-
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08)
-    fig.update_layout(hoversubplots="axis")
-    fig.add_trace(line(chart_data, FX, "Average USD/PHP"), row=1, col=1)
-    fig.add_trace(line(chart_data, selected, label, AMBER), row=2, col=1)
-    fig.update_yaxes(title_text=FX_UNIT, row=1, col=1)
-    fig.update_yaxes(title_text=unit, row=2, col=1)
-    fig.update_xaxes(hoverformat="%Y" if frequency == "Y" else "%b %Y")
-    show_chart(fig, height=380)
-    st.write(describe_association(coefficient, len(comparison), period_name))
-    st.caption(f"Sources: Frankfurter and {source}. The charts compare observations from the same period. This is a historical association and does not establish causation.")
+    comparisons = {
+        key: comparison(frame, observations, key, INDICATORS[key][1], today) for key in available
+    }
+    show_indicator_comparison(categories, comparisons, observations)
 
     st.subheader("Historical correlations")
-    st.caption("Positive values move in the same direction as USD/PHP (weaker peso); negative values move inversely (stronger peso).")
-    with st.container(key="correlation_toolbar"):
-        filter_column, sort_column = st.columns([1, 1], vertical_alignment="center")
-        frequency_filter = filter_column.segmented_control(
-            "Observation frequency", ("All", "Annual", "Monthly"), default="All",
+    st.caption("Positive correlations indicate movement in the same direction as USD/PHP. Negative correlations indicate movement in opposite directions.")
+    tables = {}
+    for method in ("Levels", "First differences"):
+        rows = []
+        for column in available:
+            label, interval, *_ = INDICATORS[column]
+            matched, coefficient = correlation_sample(comparisons[column], column, method)
+            period_format = "%Y" if interval == "Y" else "%b %Y"
+            coverage = (
+                f"{matched.index.min().strftime(period_format)} – {matched.index.max().strftime(period_format)}"
+                if not matched.empty else "Unavailable"
+            )
+            rows.append({
+                "id": column, "Indicator": label, "Frequency": "Annual" if interval == "Y" else "Monthly",
+                "Matched periods": len(matched), "Correlation": coefficient, "Coverage": coverage,
+            })
+        tables[method] = pd.DataFrame(rows).set_index("id")
+    show_correlation_ranking(tables, categories)
+
+
+indicator_comparison_component = st.components.v2.component(
+    "indicator_comparison",
+    html="""
+        <div class="indicator-comparison">
+            <p class="indicator-description"></p>
+            <div class="peso-kpis indicator-kpis">
+                <div class="peso-kpi"><span>Latest matched value</span><strong></strong><small></small></div>
+                <div class="peso-kpi"><span>Correlation with USD/PHP</span><strong></strong><small>Historical association</small>
+                    <div class="indicator-correlation-gauge" aria-hidden="true"><i></i></div></div>
+                <div class="peso-kpi"><span>Matched periods</span><strong></strong><small></small></div>
+            </div>
+            <div class="indicator-plot" role="group" aria-label="Synchronized USD/PHP and economic indicator charts"></div>
+            <p class="indicator-empty" hidden>No completed periods have both an exchange rate and an observation for this indicator.</p>
+            <p class="indicator-association"></p>
+            <p class="indicator-sources"></p>
+            <p class="indicator-data-note" hidden></p>
+        </div>
+    """,
+    js=Path(__file__).with_name(".streamlit").joinpath("indicators.js").read_text(),
+    isolate_styles=False,
+)
+
+
+def chart_range(values):
+    low, high = float(values.min()), float(values.max())
+    padding = max((high - low) * .09, abs(low) * .04 if high == low else 0, .01)
+    return [low - padding, high + padding]
+
+
+@st.fragment
+def show_indicator_comparison(categories, comparisons, observations):
+    with filter_toolbar("indicator_toolbar"):
+        category = st.selectbox(
+            "Category", [name for name, values in categories.items() if values],
+            key="indicator_category", width=220,
+        )
+        selected = st.selectbox(
+            "Indicator", categories[category], format_func=lambda key: INDICATORS[key][0],
+            key=f"indicator_{category}", width=310,
+        )
+    label, frequency, unit, explanation, source = INDICATORS[selected]
+    periods = comparisons[selected]
+    matched, coefficient = correlation_sample(periods, selected, "Levels")
+    payload = dict(key=selected, name=label, frequency=frequency, unit=unit,
+                   compatibility=category, description=explanation, source=source, count=len(matched))
+    if not matched.empty:
+        chart_data = periods.loc[periods["Date"].between(matched.index.min(), matched.index.max())]
+        values = chart_data[selected] / 1_000_000_000 if selected.endswith("_FDI") else chart_data[selected]
+        dates = chart_data["Date"].dt.strftime("%Y-%m-%d").tolist()
+        date_padding = pd.Timedelta(days=12 if frequency == "M" else 65)
+        payload.update(
+            dates=dates,
+            fx=chart_data[FX].astype(object).where(chart_data[FX].notna(), None).tolist(),
+            series=values.astype(object).where(values.notna(), None).tolist(),
+            coverage=[(chart_data["Date"].iloc[0] - date_padding).strftime("%Y-%m-%d"),
+                      (chart_data["Date"].iloc[-1] + date_padding).strftime("%Y-%m-%d")],
+            fxRange=chart_range(chart_data[FX]), seriesRange=chart_range(values),
+            latest=float(values.dropna().iloc[-1]),
+            latestPeriod=matched.index[-1].strftime("%Y" if frequency == "Y" else "%B %Y"),
+            correlation=float(coefficient) if np.isfinite(coefficient) else None,
+            association=(
+                f"Levels · {matched.index.min():%b %Y} – {matched.index.max():%b %Y}. "
+                + describe_association(coefficient, len(matched), "years" if frequency == "Y" else "periods")
+            ),
+        )
+    if selected == RESERVES:
+        payload["dataNote"] = (
+            "BSP year-end observations through 2024 and monthly observations from 2025. "
+            "Blank months are omitted from the sample. Markers show source observations."
+        )
+        payload["sparse"] = True
+    elif selected == POLICY:
+        payload["source"] = "BSP via BIS daily policy rates"
+        payload["dataNote"] = "Effective target rates are averaged over FX publication dates within each complete month."
+    native = observations.loc[observations["indicator"].eq(selected)]
+    if selected == POLICY:
+        native = native.loc[native["source"].str.startswith("BIS")]
+    seen = pd.to_datetime(native["retrieval_date"], errors="coerce").max()
+    source_periods = native.loc[native["status"].isin(["observed", "coverage_end"]), "reference_period"]
+    cutoff = source_periods.max() if not source_periods.empty else "unavailable"
+    checked = f"{seen:%d %b %Y} ({(today - seen).days} days ago)" if pd.notna(seen) else "unavailable"
+    payload["dataNote"] = (
+        f"{payload.get('dataNote', '')} Latest source period: {cutoff}. "
+        f"Source last checked: {checked}. Retrieval date and release date are separate."
+    ).strip()
+    indicator_comparison_component(key="economic_comparison", data=payload)
+    details = analysis_expander("View matched indicator periods", "indicator_observations", "table_chart")
+    with details:
+        if details.open:
+            if matched.empty:
+                st.caption("No matched observations are available.")
+            else:
+                period_format = "%Y" if frequency == "Y" else "%b %Y"
+                st.caption(
+                    "BSP year-end and monthly observations on a monthly grid." if selected == RESERVES
+                    else ("Annual periods." if frequency == "Y" else "Monthly periods.")
+                )
+                def cell(value, precision):
+                    return (f"{value:,.{precision}f}", value, "") if value is not None else ("Missing", None, "")
+                rows = [
+                    ((pd.Timestamp(date).strftime(period_format), date, ""), cell(fx, 3), cell(value, 2))
+                    for date, fx, value in zip(payload["dates"], payload["fx"], payload["series"])
+                ]
+                analysis_table("indicator-observation-table", f"USD/PHP and {label}",
+                               ("Period", "Average USD/PHP (pesos per US dollar)", f"{label} ({unit})"),
+                               rows, numeric=(1, 2))
+
+
+@st.fragment
+def show_correlation_ranking(tables, categories):
+    with filter_toolbar("correlation_toolbar"):
+        method = st.segmented_control("Analysis method", ("Levels", "First differences"),
+                                      default="Levels", key="correlation_method") or "Levels"
+        frequency_filter = st.segmented_control(
+            "Frequency", ("All", "Annual", "Monthly"), default="All", key="correlation_frequency",
         ) or "All"
-        ranking = sort_column.selectbox(
-            "Sort correlations", ("Absolute strength", "Most positive", "Most negative", "Indicator name"),
+        ranking = st.selectbox(
+            "Sort by", ("Absolute strength", "Most positive", "Most negative", "Indicator name"),
             width=240,
         )
-    rows = []
-    for column in available:
-        other_label, interval, *_ = INDICATORS[column]
-        matched = period_comparison(frame, column, interval).dropna(subset=[FX, column])
-        coefficient = matched[FX].corr(matched[column]) if len(matched) >= 3 else np.nan
-        rows.append({
-            "Indicator": other_label, "Frequency": "Annual" if interval == "Y" else "Monthly",
-            "Matched periods": len(matched), "Correlation": coefficient,
-            "Coverage": (f"{matched['Date'].min():%b %Y} – {matched['Date'].max():%b %Y}"
-                         if not matched.empty else "Unavailable"),
-        })
-    table = pd.DataFrame(rows)
+    table = tables[method]
     if frequency_filter != "All":
         table = table.loc[table["Frequency"] == frequency_filter]
     if ranking == "Absolute strength":
@@ -639,58 +912,50 @@ def show_context(frame):
         table = table.sort_values("Indicator")
     else:
         table = table.sort_values("Correlation", ascending=ranking == "Most negative")
-    chart_rows = table.dropna(subset=["Correlation"])
-    if chart_rows.empty:
-        st.info("No correlations are available at this frequency.")
-    else:
-        fig = go.Figure(go.Bar(
-            x=chart_rows["Correlation"], y=chart_rows["Indicator"], orientation="h",
-            marker=dict(
-                color=[INDIGO if value < 0 else TEAL for value in chart_rows["Correlation"]],
-                cornerradius=4,
-            ),
-            text=chart_rows["Correlation"].map("{:+.2f}".format), textposition="outside",
-            textfont=dict(color="#F8FAFC" if theme_type == "dark" else "#0F172A"),
-            cliponaxis=False, selected=dict(marker=dict(opacity=1)), unselected=dict(marker=dict(opacity=1)),
-            customdata=chart_rows[["Frequency", "Matched periods", "Coverage"]],
-            hovertemplate="%{y}<br>Correlation %{x:+.2f}<br>%{customdata[0]} · %{customdata[1]} periods"
-                          "<br>%{customdata[2]}<extra></extra>",
-        ))
-        fig.update_layout(clickmode="event+select")
-        fig.update_xaxes(
-            range=[-1.12, 1.12], title_text="Correlation", dtick=.5,
-            showgrid=True, gridcolor="rgba(148,163,184,.17)",
-            zeroline=True, zerolinecolor="rgba(148,163,184,.75)", zerolinewidth=2,
-        )
-        fig.update_yaxes(autorange="reversed")
-        def select_correlation_indicator():
-            points = st.session_state["correlation_bars"].selection.points
-            if not points:
-                return
-            name = points[-1]["y"]
-            for group_name, columns in categories.items():
-                for column in columns:
-                    if INDICATORS[column][0] == name:
-                        st.session_state["indicator_category"] = group_name
-                        st.session_state[f"indicator_{group_name}"] = column
-                        return
+    chart_rows = [
+        dict(id=key, name=row["Indicator"], value=float(row["Correlation"]), formatted=format_signed(row["Correlation"]),
+             frequency=row["Frequency"], matched=int(row["Matched periods"]), coverage=row["Coverage"])
+        for key, row in table.dropna(subset=["Correlation"]).iterrows()
+    ]
 
-        with st.container(key="correlation_chart"):
-            show_chart(
-                fig, height=max(210, 43 * len(chart_rows) + 48), hovermode="closest",
-                key="correlation_bars", on_select=select_correlation_indicator, selection_mode="points",
-            )
+    def select_indicator():
+        key = st.session_state["correlation_ranking"]["selected"]
+        for category, indicators in categories.items():
+            if key in indicators:
+                st.session_state["indicator_category"] = category
+                st.session_state[f"indicator_{category}"] = key
+                st.session_state["correlation_open_indicator"] = True
+                break
+
+    correlation_ranking_component(
+        key="correlation_ranking", data={"rows": chart_rows}, on_selected_change=select_indicator,
+    )
+    if st.session_state.pop("correlation_open_indicator", False):
+        st.rerun()
+    if chart_rows:
         st.caption("Select a bar to update the indicator chart above.")
-    st.caption("Correlation does not establish causation. Annual and monthly results differ in resolution and sample size.")
-    with st.expander("Correlation data"):
-        correlation_table = table.to_html(
-            index=False, border=0, justify="left", na_rep="—",
-            formatters={"Matched periods": "{:d}".format, "Correlation": "{:+.2f}".format},
-        )
-        st.html(
-            '<div class="correlation-data-table" role="region" aria-label="Correlation data" tabindex="0">'
-            f'{correlation_table}</div>'
-        )
+    st.caption(
+        f"{method} · Pearson correlation · Three or more matched pairs required. "
+        "Samples differ in frequency, coverage, and size. Missing periods are excluded. "
+        "Reserves include sparse year-ends through 2024. Correlation does not establish causation."
+    )
+    if method == "First differences":
+        st.caption("Each pair compares changes between consecutive calendar periods. Coverage dates mark the ending periods.")
+    if table["Correlation"].isna().any():
+        st.caption("The table shows unavailable coefficients for insufficient or constant samples.")
+    count = len(table)
+    st.caption(f"{count} {'indicator matches' if count == 1 else 'indicators match'} the frequency filter.")
+    with analysis_expander("Correlation data", "analysis_correlations", "table_chart"):
+        table_rows = []
+        for name, frequency, matched, coefficient, coverage in table.itertuples(index=False, name=None):
+            correlation = ("—", None, "")
+            if pd.notna(coefficient):
+                tone = "correlation-positive" if coefficient > 0 else "correlation-negative" if coefficient < 0 else ""
+                correlation = (format_signed(coefficient), coefficient, tone)
+            table_rows.append(((name, name, ""), (frequency, frequency, ""), (str(matched), matched, ""),
+                               correlation, (coverage, coverage, "")))
+        analysis_table("correlation-data-table", f"Historical correlations · {method}", table.columns,
+                       table_rows, numeric=(2, 3))
 
 
 def show_forecast(frame):
@@ -699,7 +964,7 @@ def show_forecast(frame):
         "The model estimates the average USD/PHP rate for a future month. "
         "The comparison assumes the rate stays at the latest completed month’s average."
     )
-    with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
+    with filter_toolbar("forecast_toolbar"):
         horizon = st.segmented_control(
             "Forecast horizon", (1, 2), default=1, required=True, key="forecast_horizon", wrap=False,
             format_func=lambda value: "1 month" if value == 1 else "2 months",
@@ -737,7 +1002,7 @@ def show_forecast(frame):
     if prediction is None:
         st.info("The latest available month has insufficient history for this forecast.")
     else:
-        origin = features.index[-1]
+        origin = features.dropna().index[-1]
         target = origin + horizon
         baseline_rate = features.at[origin, "Latest average"]
         delta = round(prediction - baseline_rate, 2)
@@ -746,13 +1011,13 @@ def show_forecast(frame):
             <div class="peso-kpi peso-forecast-summary">
                 <div>
                     <p class="peso-unit">Predicted average · {target:%B %Y}</p>
-                    <p class="peso-rate">₱{prediction:.2f}</p>
+                    <p class="peso-rate">{format_rate(prediction)}</p>
                     <p class="peso-unit">Per US dollar</p>
                     <p class="peso-unit">Data through {origin:%B %Y} (last completed month used)</p>
                 </div>
                 <div>
                     <p class="peso-unit">Unchanged-rate baseline</p>
-                    <p><strong>₱{baseline_rate:.2f}</strong></p>
+                    <p><strong>{format_rate(baseline_rate)}</strong></p>
                     <p class="peso-unit">{delta_sign}₱{abs(delta):.2f} vs. baseline per US dollar</p>
                 </div>
                 <p class="peso-forecast-reliability">{reliability_note}</p>
@@ -767,7 +1032,14 @@ def show_forecast(frame):
 
     if prediction is None:
         st.write(reliability_note)
-    error_labels = errors.map("₱{:.2f}".format)
+    error_labels = errors.map(format_rate)
+    rmse = history[list(methods)].sub(actual, axis=0).pow(2).mean().pow(.5)
+    relative = (model_error / baseline_error - 1) * 100 if baseline_error else None
+    first, last = pd.Period(history["Month"].iloc[0]), pd.Period(history["Month"].iloc[-1])
+    st.caption(f"Evaluated targets: {first:%b %Y} – {last:%b %Y} · "
+               f"{len(history)} shared forecast origins.")
+    if relative is not None:
+        st.caption(f"Random Forest MAE relative to baseline: {format_signed(relative, precision=1)}%.")
     accuracy = (np.sign(history[methods[0]] - baseline) == np.sign(actual - baseline)).mean()
     metric_cards([
         ("Random forest MAE", error_labels[methods[0]], "Per US dollar", ""),
@@ -790,22 +1062,16 @@ def show_forecast(frame):
     with st.container(key="forecast_mae_chart"):
         show_chart(fig, height=190, hovermode="closest")
 
-    with st.expander("See historical results and method"):
-        st.html(f"""
-            <div class="forecast-comparison-table">
-                <table aria-label="Historical forecast comparison">
-                    <thead><tr>
-                        <th scope="col">Method</th>
-                        <th scope="col">Mean absolute error (PHP per USD)</th>
-                        <th scope="col">Direction correct (%)</th>
-                    </tr></thead>
-                    <tbody>
-                        <tr><th scope="row">{methods[0]}</th><td>{error_labels[methods[0]]}</td><td>{accuracy:.1%}</td></tr>
-                        <tr><th scope="row">{methods[1]}</th><td>{error_labels[methods[1]]}</td><td>—</td></tr>
-                    </tbody>
-                </table>
-            </div>
-        """)
+    with analysis_expander("Historical forecast results", "analysis_forecast", "query_stats"):
+        analysis_table(
+            "forecast-comparison-table", "Historical forecast comparison",
+            ("Method", "MAE (PHP per USD)", "RMSE (PHP per USD)", "Direction correct (%)"),
+            [((method, method, ""), (error_labels[method], errors[method], ""),
+              (format_rate(rmse[method]), rmse[method], ""),
+              (f"{accuracy:.1%}", accuracy, "") if index == 0 else ("—", None, ""))
+             for index, method in enumerate(methods)],
+            numeric=(1, 2, 3),
+        )
         chart = history.assign(Date=pd.to_datetime(history["Month"]))
         model = line(chart, methods[0], methods[0], INDIGO)
         comparison = line(chart, methods[1], methods[1], AMBER)
@@ -837,10 +1103,55 @@ def show_forecast(frame):
             zerolinewidth=1.5, zerolinecolor="#64748b",
         )
         show_chart(fig, height=240)
-        st.caption("Each forecast uses information available at its historical forecast date. Direction counts whether the rate rose, fell, or stayed unchanged relative to the starting monthly average.")
+    with analysis_expander("Forecast methodology", "analysis_method", "description"):
+        st.write(
+            "Training targets end by the forecast origin. Historical FX release timestamps and vintages "
+            "are unavailable. Direction uses exact signs relative to the origin mean; an unchanged outcome "
+            "is correct only for a prediction of no change. The unchanged-rate baseline always predicts no "
+            "change and is used to compare forecast errors."
+        )
 
 
 today = pd.Timestamp.now(tz="Asia/Manila").tz_localize(None).normalize()
+
+
+@lru_cache(maxsize=1)
+def plotly_bundle():
+    return b64encode(compress(get_plotlyjs().encode(), mtime=0)).decode()
+
+
+def load_plotly_renderer():
+    # Serve the installed Plotly bundle without relying on a CDN or the order
+    # in which Streamlit mounts its native Plotly elements.
+    st.html(f"""
+        <span hidden id="peso-plotly-bundle" data-peso-plotly="{plotly_bundle()}"></span>
+        <script>
+        (() => {{
+            if (window.pesoPlotlyReady) return;
+            const holder = document.getElementById("peso-plotly-bundle");
+            window.pesoPlotlyReady = (async () => {{
+                const bytes = Uint8Array.from(atob(holder.dataset.pesoPlotly), byte => byte.charCodeAt(0));
+                const decompressed = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+                const url = URL.createObjectURL(await new Response(decompressed).blob());
+                try {{
+                    await new Promise((resolve, reject) => {{
+                        const script = document.createElement("script");
+                        script.src = url;
+                        script.onload = () => {{ script.remove(); resolve(); }};
+                        script.onerror = () => {{ script.remove(); reject(new Error("Plotly script could not load")); }};
+                        document.head.append(script);
+                    }});
+                    if (typeof window.Plotly?.newPlot !== "function") throw new Error("Plotly export unavailable");
+                    return window.Plotly;
+                }} finally {{
+                    URL.revokeObjectURL(url);
+                }}
+            }})();
+            window.pesoPlotlyReady.catch(() => {{}});
+            window.dispatchEvent(new Event("peso-plotly-ready"));
+        }})();
+        </script>
+    """, unsafe_allow_javascript=True)
 
 
 def dashboard_page():
@@ -875,7 +1186,7 @@ def dashboard_page():
                 const buttons = [...nav.querySelectorAll("button[data-tab]")];
                 const scroller = nav.closest('[data-testid="stMain"]') || window;
                 window.pesoNavigationCleanup?.();
-                const initialNavigation = !window.pesoNavigationCleanup;
+                const state = window.pesoNavigationState ||= {until: 0, initialized: false, userScrollUntil: 0};
                 const handlers = new AbortController();
                 const options = {passive: true, signal: handlers.signal};
                 const toggle = nav.querySelector(".peso-theme-toggle");
@@ -914,8 +1225,12 @@ def dashboard_page():
                 }, options);
 
                 window.pesoNavigationCleanup = () => handlers.abort();
-                const current = () => buttons.find(button => button.dataset.tab ===
-                    new URL(location.href).searchParams.get("tab")) || buttons[0];
+                const current = () => {
+                    const url = new URL(location.href);
+                    return buttons.find(button => button.dataset.tab === url.searchParams.get("tab"))
+                        || buttons.find(button => `#${button.dataset.section}` === url.hash)
+                        || buttons[0];
+                };
                 const activate = (active) => buttons.forEach(button => {
                     if (button === active) button.setAttribute("aria-current", "location");
                     else button.removeAttribute("aria-current");
@@ -927,12 +1242,12 @@ def dashboard_page():
                     if (push) history.pushState(history.state, "", url);
                     else history.replaceState(history.state, "", url);
                 };
-                let suppressScroll = 0;
                 const go = (button, smooth, focus, attempts = 90) => {
                     if (!nav.isConnected || handlers.signal.aborted) return;
                     const section = document.getElementById(button.dataset.section);
                     if (!section) {
                         if (attempts > 0) requestAnimationFrame(() => go(button, smooth, focus, attempts - 1));
+                        else state.until = 0;
                         return;
                     }
                     activate(button);
@@ -942,7 +1257,7 @@ def dashboard_page():
                     }
                     const behavior = smooth && !matchMedia("(prefers-reduced-motion: reduce)").matches
                         ? "smooth" : "instant";
-                    suppressScroll = performance.now() + (behavior === "smooth" ? 850 : 140);
+                    state.until = performance.now() + (behavior === "smooth" ? 850 : 140);
                     section.scrollIntoView({behavior, block: "start"});
                 };
                 nav.addEventListener("click", event => {
@@ -953,8 +1268,16 @@ def dashboard_page():
                 }, options);
                 const restore = () => go(current(), false, false);
                 window.addEventListener("popstate", restore, options);
+                const allowScrollTracking = () => { state.userScrollUntil = performance.now() + 900; };
+                scroller.addEventListener("wheel", allowScrollTracking, options);
+                scroller.addEventListener("touchmove", allowScrollTracking, options);
+                document.addEventListener("keydown", event => {
+                    if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown"].includes(event.key)
+                        && !event.target.closest("button,input,[role=combobox]")) allowScrollTracking();
+                }, options);
                 scroller.addEventListener("scroll", () => {
-                    if (performance.now() < suppressScroll) return;
+                    const now = performance.now();
+                    if (!state.initialized || now < state.until || now > state.userScrollUntil) return;
                     const line = Math.max(nav.getBoundingClientRect().bottom + 56, 130);
                     const active = buttons.filter(button => {
                         const section = document.getElementById(button.dataset.section);
@@ -964,27 +1287,36 @@ def dashboard_page():
                     writeUrl(active.dataset.tab, false);
                 }, options);
                 activate(current());
-                if (initialNavigation && new URL(location.href).searchParams.has("tab")) restore();
+                if (!state.initialized) {
+                    state.initialized = true;
+                    if (current() !== buttons[0]) {
+                        // The section can arrive several Streamlit deltas after navigation.
+                        state.until = Infinity;
+                        go(current(), false, false);
+                    }
+                }
             })();
             </script>
             """,
             unsafe_allow_javascript=True,
         )
-    csv_path = Path(__file__).with_name("FX_WIDE.csv")
-    if not csv_path.is_file():
-        st.error("The published exchange-rate dataset is unavailable.")
+    try:
+        fx_bytes, observation_bytes = read_snapshot(Path(__file__).resolve().parent)
+        frame = load_data(fx_bytes)
+        observations = load_observations(observation_bytes)
+    except ValueError as error:
+        st.error(str(error))
         return
-    version = csv_path.stat().st_mtime_ns
-    st.session_state["dataset_version"] = version
-    frame = load_data(csv_path, version)
+    st.session_state["dataset_version"] = sha256(fx_bytes).hexdigest()
     if frame.empty:
         st.error("No exchange-rate observations are available.")
         return
+    load_plotly_renderer()
     show_today(frame)
     st.divider()
     show_history(frame)
     st.divider()
-    show_context(frame)
+    show_context(frame, observations)
     st.divider()
     show_forecast(frame)
     st.divider()
@@ -992,11 +1324,7 @@ def dashboard_page():
     st.html("""
         <button id="peso-back-to-top" class="peso-back-to-top" type="button"
                 aria-label="Back to top" inert>
-            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"
-                 fill="none" stroke="currentColor" stroke-width="2.25"
-                 stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 19V5m-7 7 7-7 7 7"/>
-            </svg>
+            <span class="peso-up-icon" aria-hidden="true"></span>
         </button>
         <script>
         (() => {
@@ -1014,6 +1342,11 @@ def dashboard_page():
             };
             scroller.addEventListener("scroll", updateVisibility, {passive: true, signal: handlers.signal});
             button.addEventListener("click", () => {
+                const overview = document.querySelector('#peso-section-buttons [data-tab="overview"]');
+                if (overview) {
+                    overview.click();
+                    return;
+                }
                 const heading = document.getElementById("overview");
                 if (heading) {
                     heading.setAttribute("tabindex", "-1");

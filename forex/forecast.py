@@ -5,6 +5,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 
+from forex.periods import fx_means
+
 MIN_TRAIN_MONTHS = 60
 BACKTEST_MONTHS = 60
 
@@ -12,20 +14,7 @@ BACKTEST_MONTHS = 60
 def monthly_features(daily, as_of=None):
     if as_of is None:
         as_of = pd.Timestamp.now(tz=ZoneInfo("Asia/Manila")).date()
-    current_month = pd.Period(as_of, freq="M")
-    dates = daily["Date"].dt.to_period("M")
-    complete = dates < current_month
-    latest_date = daily["Date"].max()
-    if pd.notna(latest_date):
-        latest_month = latest_date.to_period("M")
-        last_weekday = pd.offsets.BMonthEnd().rollback(latest_month.end_time.normalize())
-        # A stale snapshot may end mid-month even if that month has since passed.
-        if latest_date < last_weekday - pd.offsets.BDay(2):
-            complete &= dates != latest_month
-    monthly = daily.loc[complete, "USD_to_PHP"].groupby(dates[complete]).mean()
-    if monthly.empty:
-        return pd.DataFrame(columns=["Latest average", "Previous average", "Three-month average"])
-    monthly = monthly.reindex(pd.period_range(monthly.index.min(), monthly.index.max(), freq="M"))
+    monthly = fx_means(daily, "M", as_of)
     return pd.DataFrame({
         "Latest average": monthly,
         "Previous average": monthly.shift(1),
@@ -35,6 +24,12 @@ def monthly_features(daily, as_of=None):
 
 def evaluate_forecast(features, horizon):
     """Fit on targets observable by each origin, then predict its future target."""
+    if horizon not in (1, 2):
+        raise ValueError("Forecast horizon must be one or two calendar months.")
+    if not features.empty:
+        calendar = pd.period_range(features.index[0], features.index[-1], freq="M")
+        if not features.index.equals(calendar):
+            raise ValueError("Forecast features must use a consecutive monthly index.")
     target = features["Latest average"].shift(-horizon)
     usable = features.notna().all(axis=1)
     origins = features.index[usable & target.notna()]
@@ -59,6 +54,6 @@ def evaluate_forecast(features, horizon):
             })
 
     forecast = None
-    if len(features) and usable.iloc[-1]:
-        forecast = predict(features.index[-1])
+    if usable.any():
+        forecast = predict(features.index[usable][-1])
     return pd.DataFrame(results), forecast
