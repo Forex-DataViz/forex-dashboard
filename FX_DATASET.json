@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "sha256": {
-    "FX_OBSERVATIONS.csv": "9ac038b1fd29b0ac2802ae92d5276cb9191a7aa3f0f334a1cf26efcafdbb8f61",
-    "FX_WIDE.csv": "6f80f26d94e8acb0cf74e27f6d5c58d0f078373d481baa73832ee9139b797395"
+    "FX_OBSERVATIONS.csv": "fe7a0b1309e71d2bc99a522463aa9beefcd31d6aa0b5c11770a95c4bcbe02d52",
+    "FX_WIDE.csv": "2dc8a1703ae48bc46ff19dadb4d3fbc7a404803ad32d8acd6051a6fa73e93e32"
   }
 }
